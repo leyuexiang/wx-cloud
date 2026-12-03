@@ -101,10 +101,11 @@ spring:
         order: -2
         uri: http://127.0.0.1:48192
         predicates:
-        - Path=/api/operation/dim3d/scene/publication/preview,/api/operation/dim3d/scene/publication/preview/resources,/api/operation/dim3d/scene/publication/preview/file,/api/tenant/web/dim3d/scene/publication/preview,/api/tenant/web/dim3d/scene/publication/preview/resources,/api/tenant/web/dim3d/scene/publication/preview/file
+        - Path=/api/operation/dim3d/scene/publication/preview,/api/operation/dim3d/scene/publication/preview/resources,/api/operation/dim3d/scene/publication/preview/file,/api/operation/dim3d/scene/publication/preview/sceneBasic,/api/operation/dim3d/scene/publication/preview/threeD,/api/operation/dim3d/scene/publication/preview/twoD,/api/operation/dim3d/scene/publication/preview/dependenciesByinstances,/api/tenant/web/dim3d/scene/publication/preview,/api/tenant/web/dim3d/scene/publication/preview/resources,/api/tenant/web/dim3d/scene/publication/preview/file,/api/tenant/web/dim3d/scene/publication/preview/sceneBasic,/api/tenant/web/dim3d/scene/publication/preview/threeD,/api/tenant/web/dim3d/scene/publication/preview/twoD,/api/tenant/web/dim3d/scene/publication/preview/dependenciesByinstances
+        - Method=POST
         filters:
         - RemoveRequestHeader=x-bot-user
-        - RewritePath=^/api/(?:operation|tenant/web)/dim3d/(?<path>scene/publication/preview(?:/resources|/file)?)$, /admin-api/dim3d/$\{path}
+        - RewritePath=^/api/(?:operation|tenant/web)/dim3d/(?<path>scene/publication/preview(?:/(?:resources|file|sceneBasic|threeD|twoD|dependenciesByinstances))?)$, /admin-api/dim3d/$\{path}
       # 模型、图标、模板和登录场景复用三维服务的端别校验。
       - id: operation-dim3d-platform-test148
         order: -1

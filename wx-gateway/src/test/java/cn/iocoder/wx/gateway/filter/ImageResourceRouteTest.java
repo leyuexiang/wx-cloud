@@ -166,14 +166,18 @@ class ImageResourceRouteTest {
         }
     }
 
-    /** 带票据的三种匿名消费优先走原入口，签发票据等管理操作仍走受鉴权入口。 */
+    /** 票据读取与资源签发匹配精确白名单，签发票据等管理操作仍走受鉴权入口。 */
     @Test
     void previewAliasesKeepTicketRoutesOutsideThePlatformGuard() throws Exception {
         var preview = route("dim3d-ticket-preview-compat-api");
+        assertEquals(List.of("POST"), preview.getPredicates().stream()
+                .filter(definition -> "Method".equals(definition.getName()))
+                .flatMap(definition -> definition.getArgs().values().stream()).toList());
         for (String platform : List.of("operation", "tenant")) {
             assertTrue(preview.getOrder() < route(platform + "-dim3d-platform-api").getOrder());
             String root = "/api/" + (platform.equals("tenant") ? "tenant/web" : platform) + "/dim3d/scene/publication";
-            for (String suffix : List.of("/preview", "/preview/resources", "/preview/file")) {
+            for (String suffix : List.of("/preview", "/preview/resources", "/preview/file", "/preview/sceneBasic",
+                    "/preview/threeD", "/preview/twoD", "/preview/dependenciesByinstances")) {
                 var exchange = MockServerWebExchange.from(MockServerHttpRequest.post(root + suffix)
                         .header("X-Scene-Ticket", "test-ticket"));
                 assertTrue(predicate(preview).test(exchange));

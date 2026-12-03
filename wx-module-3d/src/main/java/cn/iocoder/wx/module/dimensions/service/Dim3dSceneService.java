@@ -66,8 +66,10 @@ public class Dim3dSceneService {
     // 只映射已定义的场景引用字段，资源编号和未知扩展中的普通 id 保持原值。
     private static final Set<String> TEMPLATE_REFERENCE_FIELDS = Set.of("instanceId", "parentInstanceId", "parentId",
             "objectId", "sourceObjectId", "targetObjectId", "layerId", "sourceLayerId", "targetLayerId",
-            "layerKey", "ownerKey", "actionTargetUuid", "observationTargetUuid");
-    private static final Set<String> TEMPLATE_REFERENCE_ARRAYS = Set.of("objectIds", "actionTargetWidgetIds");
+            "layerKey", "ownerKey", "actionTargetUuid", "observationTargetUuid", "sourceModelValue", "targetModelValue",
+            "sourceWidgetId", "targetWidgetId", "chunkId", "streamingGroupId");
+    private static final Set<String> TEMPLATE_REFERENCE_ARRAYS = Set.of("objectIds", "actionTargetWidgetIds",
+            "actionTargetWidgetGroupIds", "childGroupIds");
     // 模板首版复用场景修订表，目录关联用于阻止普通编辑入口改写模板。
     private static final String TEMPLATE_SCENE = """
             EXISTS (SELECT 1 FROM wx_3d_scene_template t
@@ -111,6 +113,7 @@ public class Dim3dSceneService {
         // 首版空快照由服务端产生，四个域始终成套存在，后续保存只追加不可变修订。
         ObjectNode scene = json.createObjectNode().put("schemaVersion", 1).put("name", name).put("sceneType", type);
         scene.putObject("domainSlots").put("twoD", "present").put("threeD", "present"); scene.putObject("metadata");
+        scene.putObject("requestGlobalConfig"); scene.putArray("publicRequests"); scene.putArray("sceneActions");
         ObjectNode threeD = json.createObjectNode();
         ObjectNode base = threeD.putObject("baseConfig");
         base.set("coordinateSystem", defaultSceneCoordinates(type));
@@ -319,6 +322,7 @@ public class Dim3dSceneService {
         if (!Objects.equals(row.get("scene_type"), parsed.get(0).path("sceneType").asText()) ||
                 !"present".equals(parsed.get(0).path("domainSlots").path("twoD").asText()) ||
                 !"present".equals(parsed.get(0).path("domainSlots").path("threeD").asText())) throw bad("场景类型或四包域声明无效");
+        normalizePackages(packages, parsed);
         String name = text(parsed.get(0), "name", 100);
         String hash = digest(body.path("baseRevisionNo").asText() + "\n" + String.join("\n", packages));
         var replay = jdbc.queryForList("SELECT * FROM wx_3d_scene_revision WHERE tenant_id=? AND scene_id=? AND request_id=?", actor.tenant(), requireId(id), request);
@@ -332,6 +336,7 @@ public class Dim3dSceneService {
         int current = ((Number) row.get("current_revision")).intValue();
         if (current != body.path("baseRevisionNo").asInt()) return Map.of("sceneId", id, "conflict", true, "conflictRevisionNo", current);
         validateNodeTree(parsed.get(1), "gis".equals(row.get("scene_type")));
+        SceneFourPackageRules.validate(parsed.get(0), parsed.get(1), parsed.get(2), parsed.get(3));
         // DATA-06 先在保存门禁构建同书签派生索引，来源摘要只覆盖四包正文，确保后续索引存储不会接受无法重建的区块成员。
         try {
             SceneRevisionDerivedIndex.build(actor.tenant(), id, current + 1,
@@ -854,11 +859,24 @@ public class Dim3dSceneService {
                 !"present".equals(parsed.get(0).path("domainSlots").path("threeD").asText())) throw bad("场景类型或四包域声明无效");
         ((ObjectNode) parsed.get(0)).put("name", templateName);
         packages.set(0, parsed.get(0).toString());
+        normalizePackages(packages, parsed);
         validateNodeTree(parsed.get(1), "gis".equals(sceneType));
         validateTemplateScope(parsed.get(1), parsed.get(2), parsed.get(3), scope);
+        SceneFourPackageRules.validate(parsed.get(0), parsed.get(1), parsed.get(2), parsed.get(3), true);
         if ("twoD".equals(scope)) packages.set(1, emptyThreeD(sceneType));
         if ("threeD".equals(scope)) packages.set(2, emptyTwoD());
         return packages;
+    }
+
+    /** 规范化旧文件的溢出绑定及失效资源归属，普通四包仍保留调用端原文。 */
+    private static void normalizePackages(List<String> packages, List<JsonNode> parsed) {
+        var dependencies = (ObjectNode) parsed.get(3);
+        var scene = (ObjectNode) parsed.get(0);
+        boolean normalizedGlobals = SceneFourPackageRules.normalizeSceneGlobals(scene, dependencies);
+        boolean merged = SceneFourPackageRules.mergeBindingOverflow(scene, dependencies);
+        boolean pruned = SceneFourPackageRules.removeDanglingResourceOwners(parsed.get(1), parsed.get(2), dependencies);
+        if (normalizedGlobals || merged) packages.set(0, scene.toString());
+        if (normalizedGlobals || merged || pruned) packages.set(3, dependencies.toString());
     }
 
     /** 单域模板只接收已裁剪的四包，防止被排除的域或依赖随快照进入目录。 */
@@ -930,6 +948,10 @@ public class Dim3dSceneService {
             ObjectNode threeD = (ObjectNode) json.readTree(sourceRevision.get("three_d_json").toString());
             ObjectNode twoD = (ObjectNode) json.readTree(sourceRevision.get("two_d_json").toString());
             ObjectNode dependencies = (ObjectNode) json.readTree(sourceRevision.get("dependencies_json").toString());
+            // 同版旧模板在实例化副本内恢复历史绑定，模板修订内容继续保持不可变。
+            SceneFourPackageRules.normalizeSceneGlobals(scene, dependencies);
+            SceneFourPackageRules.mergeBindingOverflow(scene, dependencies);
+            SceneFourPackageRules.removeDanglingResourceOwners(threeD, twoD, dependencies);
             scene.put("name", name);
             if (twoDTargetType != null) {
                 scene.put("sceneType", twoDTargetType);
@@ -941,6 +963,11 @@ public class Dim3dSceneService {
             collectReferenceIds(threeD.path("layers"), "id", references);
             collectReferenceIds(threeD.path("layers"), "layerKey", references);
             collectReferenceIds(twoD.path("components"), "instanceId", references);
+            JsonNode streaming = threeD.path("streaming");
+            collectReferenceIds(streaming.path("chunks"), "id", references);
+            collectReferenceIds(streaming.path("groups"), "id", references);
+            // 自动组标识属于播放器识别的协议常量，其他分组编号都随实例化替换。
+            references.remove("editor-auto-near-camera-group");
             // 二维结构树保存分组编号和成员字符串，不能只处理 components 中的实例编号。
             var layerNodes = new ArrayDeque<JsonNode>();
             twoD.path("layerTree").forEach(layerNodes::add);
@@ -959,10 +986,180 @@ public class Dim3dSceneService {
             for (JsonNode component : twoD.path("components"))
                 remapIdentity(component.path("contentJson").path("widget"), references);
             remapWidgetLayerTree(twoD.path("layerTree"), references);
+            for (JsonNode group : streaming.path("groups")) remapIdentity(group, references);
+            for (JsonNode chunk : streaming.path("chunks")) {
+                // 旧模板可能缺少仅由运行索引使用的区块编号。只在实例化副本补齐。
+                if (chunk instanceof ObjectNode entry) {
+                    if (entry.path("id").asText().isBlank()) entry.put("id", Long.toString(IdWorker.getId()));
+                    else remapIdentity(entry, references);
+                    entry.put("sceneId", sceneId);
+                }
+            }
+            remapConfigurationIds(scene, dependencies, twoD);
+            validateNodeTree(threeD, "gis".equals(scene.path("sceneType").asText()));
+            SceneFourPackageRules.validate(scene, threeD, twoD, dependencies, true);
+            try {
+                SceneRevisionDerivedIndex.build(1, sceneId, 1, "0".repeat(64), threeD);
+            } catch (IllegalArgumentException error) {
+                throw bad(error.getMessage());
+            }
             return List.of(scene.toString(), threeD.toString(), twoD.toString(), dependencies.toString());
         } catch (java.io.IOException error) {
             throw new ServiceException(500, "来源场景四包无法解析");
         }
+    }
+
+    /** 使用独立编号空间处理配置，避免把同文值的资源编号或自定义字段误当成配置身份。 */
+    private void remapConfigurationIds(ObjectNode scene, ObjectNode dependencies, ObjectNode twoD) {
+        Map<String, String> requests = new HashMap<>();
+        for (JsonNode value : scene.path("publicRequests")) {
+            if (!(value instanceof ObjectNode definition)) continue;
+            String old = definition.path("publicRequestKey").asText(
+                    definition.path("requestKey").asText(definition.path("id").asText()));
+            if (old.isBlank()) continue;
+            String next = requests.computeIfAbsent(old, ignored -> Long.toString(IdWorker.getId()));
+            definition.put("publicRequestKey", next);
+            if (definition.has("id")) definition.put("id", next);
+            if (definition.has("requestKey")) definition.put("requestKey", next);
+            if (definition.path("requestConfig") instanceof ObjectNode config && config.has("id")) config.put("id", next);
+        }
+        remapPublicRequestReferences(dependencies, requests);
+        remapPublicRequestReferences(scene.path("sceneActions"), requests);
+        remapPublicRequestReferences(twoD, requests);
+        Map<String, Map<String, String>> bindingIds = new HashMap<>();
+        for (JsonNode value : dependencies.path("dataBindings")) {
+            if (value instanceof ObjectNode binding) {
+                String old = binding.path("bindingKey").asText();
+                String instance = binding.path("owner").path("instanceId").asText();
+                if (old.isBlank() || instance.isBlank()) continue;
+                JsonNode request = binding.path("contentJson").path("requestSnapshot");
+                remapConfigIdentity(binding, "bindingKey", request);
+                Map<String, String> owner = bindingIds.computeIfAbsent(instance, ignored -> new HashMap<>());
+                owner.put(old, binding.path("bindingKey").asText());
+            }
+        }
+        for (JsonNode value : dependencies.path("deviceBindings")) {
+            if (value instanceof ObjectNode binding) remapConfigIdentity(binding, "bindingKey", binding.path("contentJson").path("legacyConfig"));
+        }
+        for (JsonNode value : dependencies.path("behaviors")) {
+            if (!(value instanceof ObjectNode behavior)) continue;
+            JsonNode legacy = behavior.path("contentJson").path("legacyConfig");
+            remapConfigIdentity(behavior, "behaviorKey", legacy);
+            remapConditionGroups(behavior.path("conditionGroups"), legacy);
+            String instance = behavior.path("owner").path("instanceId").asText();
+            remapActionParameters(behavior, instance, bindingIds, requests);
+        }
+        for (JsonNode value : scene.path("sceneActions")) {
+            if (!(value instanceof ObjectNode action)) continue;
+            remapConfigIdentity(action, "actionKey", action.path("config"));
+            remapActionParameters(action, "", bindingIds, requests);
+        }
+        // 页框子菜单的动作存放在组件配置，正式和旧镜像都要与相同请求编号和归属同步。
+        for (JsonNode value : twoD.path("components")) {
+            String instance = value.path("instanceId").asText();
+            remapActionParameters(value, instance, bindingIds, requests);
+        }
+    }
+
+    private void remapActionParameters(JsonNode node, String owner, Map<String, Map<String, String>> bindings,
+                                       Map<String, String> publicRequests) {
+        if (node instanceof ObjectNode object) {
+            JsonNode widgetMappings = object.path("widgetParameterMappings");
+            JsonNode modelMappings = object.path("modelParameterMappings");
+            if (widgetMappings.isArray() || modelMappings.isArray()) {
+                String source = object.path("parameterSource").path("id").asText(owner);
+                String widget = object.path("actionTargetWidgetIds").path(0).asText(owner);
+                String model = object.path("actionTargetUuid").asText(owner);
+                remapParameterList(widgetMappings, bindings.getOrDefault(source, Map.of()),
+                        bindings.getOrDefault(widget, Map.of()), publicRequests);
+                remapParameterList(modelMappings, bindings.getOrDefault(source, Map.of()),
+                        bindings.getOrDefault(model, Map.of()), publicRequests);
+                return;
+            }
+        }
+        for (JsonNode child : node) remapActionParameters(child, owner, bindings, publicRequests);
+    }
+
+    private void remapParameterList(JsonNode mappings, Map<String, String> source, Map<String, String> target,
+                                    Map<String, String> publicRequests) {
+        for (JsonNode node : mappings) {
+            if (!(node instanceof ObjectNode mapping)) continue;
+            String nextSource = source.get(mapping.path("sourceRequestId").asText());
+            if (nextSource != null) mapping.put("sourceRequestId", nextSource);
+            String raw = mapping.path("targetProperty").asText();
+            if (!raw.startsWith("[")) continue;
+            // 可配置组件属性也是字符串，仅转换请求参数使用的三段/四段编码。
+            try {
+                var parsed = json.readTree(raw);
+                if (!(parsed instanceof ArrayNode reference) || reference.size() < 3 || reference.size() > 4
+                        || !reference.path(0).isTextual() || !reference.path(1).isTextual() || !reference.path(2).isArray())
+                    continue;
+                String nextTarget = target.get(reference.path(0).asText());
+                if (nextTarget != null) reference.set(0, json.getNodeFactory().textNode(nextTarget));
+                String publicRequest = publicRequests.get(reference.path(3).asText());
+                if (publicRequest != null) reference.set(3, json.getNodeFactory().textNode(publicRequest));
+                mapping.put("targetProperty", reference.toString());
+            } catch (java.io.IOException ignored) {
+                // 保留旧版手填文本，其合法性继续由原参数执行入口判断。
+            }
+        }
+    }
+
+    private static void remapConfigIdentity(ObjectNode value, String field, JsonNode legacy) {
+        if (!value.path(field).isTextual()) return;
+        String next = Long.toString(IdWorker.getId());
+        value.put(field, next);
+        if (legacy instanceof ObjectNode config && config.has("id")) config.put("id", next);
+    }
+
+    private static void remapConditionGroups(JsonNode groups, JsonNode legacy) {
+        Map<String, String> remapped = new HashMap<>();
+        for (JsonNode value : groups) {
+            if (!(value instanceof ObjectNode group)) continue;
+            rememberConfigIdentity(group, "conditionGroupKey", remapped);
+            for (JsonNode item : group.path("conditions")) {
+                if (item instanceof ObjectNode condition) {
+                    rememberConfigIdentity(condition, "conditionKey", remapped);
+                    applyConfigIdentity(condition.path("contentJson"), remapped);
+                }
+            }
+            for (JsonNode item : group.path("actions")) {
+                if (item instanceof ObjectNode action) {
+                    rememberConfigIdentity(action, "actionKey", remapped);
+                    applyConfigIdentity(action.path("config"), remapped);
+                }
+            }
+        }
+        // 旧规则树用于重新编辑，和结构化视图必须保有同一组标识。
+        for (JsonNode group : legacy.path("conditionGroupList")) {
+            applyConfigIdentity(group, remapped);
+            for (JsonNode block : group.path("conditionBlokList")) {
+                applyConfigIdentity(block, remapped);
+                for (JsonNode condition : block.path("conditionList")) applyConfigIdentity(condition, remapped);
+                for (JsonNode action : block.path("actionList")) applyConfigIdentity(action, remapped);
+            }
+        }
+    }
+
+    private static void rememberConfigIdentity(ObjectNode object, String field, Map<String, String> mapping) {
+        String old = object.path(field).asText();
+        if (!old.isBlank()) object.put(field, mapping.computeIfAbsent(old, ignored -> Long.toString(IdWorker.getId())));
+    }
+
+    private static void applyConfigIdentity(JsonNode node, Map<String, String> mapping) {
+        if (!(node instanceof ObjectNode object)) return;
+        String previous = object.path("id").asText();
+        if (!previous.isBlank()) object.put("id", mapping.computeIfAbsent(previous, ignored -> Long.toString(IdWorker.getId())));
+    }
+
+    private static void remapPublicRequestReferences(JsonNode node, Map<String, String> requests) {
+        if (node instanceof ObjectNode object) {
+            for (String field : List.of("publicRequestId", "publicRequestKey")) {
+                String next = requests.get(object.path(field).asText());
+                if (next != null) object.put(field, next);
+            }
+        }
+        for (JsonNode child : node) remapPublicRequestReferences(child, requests);
     }
 
     private void collectReferenceIds(JsonNode values, String key, Map<String, String> references) {
@@ -1006,6 +1203,9 @@ public class Dim3dSceneService {
             return;
         }
         if (!node.isObject()) return;
+        JsonNode source = node.path("parameterSource");
+        if (source instanceof ObjectNode reference && ("widget".equals(source.path("kind").asText())
+                || "object".equals(source.path("kind").asText()))) remapIdentity(reference, references);
         node.fields().forEachRemaining(entry -> {
             JsonNode value = entry.getValue();
             if (value.isTextual()) {

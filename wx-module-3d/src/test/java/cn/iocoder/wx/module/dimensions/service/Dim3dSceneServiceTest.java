@@ -634,11 +634,17 @@ class Dim3dSceneServiceTest {
         templateBody.put("twoDJson", twoD.toString());
         templateBody.put("dependenciesJson", """
                 {"resources":[{"id":"source-child","assetId":"source-child","owners":[{"domain":"threeD","ownerType":"layer","ownerKey":"source-layer"}]}],
-                 "dataBindings":[{"owner":{"domain":"twoD","ownerType":"instance","instanceId":"source-widget"}}],
+                 "dataBindings":[{"bindingKey":"source-request","owner":{"domain":"twoD","ownerType":"instance","instanceId":"source-widget"},
+                   "source":{"publicRequestKey":"public-original"},
+                   "contentJson":{"requestSnapshot":{"id":"source-request","request":{"config":{"publicRequestId":"public-original"}}}}}],
                  "behaviors":[{"owner":{"domain":"threeD","ownerType":"instance","instanceId":"source-child"},
-                   "config":{"actionTargetUuid":"source-child","actionTargetWidgetIds":["source-widget"]}}],"deviceBindings":[]}
+                   "config":{"actionTargetUuid":"source-child","actionTargetWidgetIds":["source-widget"],
+                    "parameterSource":{"kind":"widget","id":"source-widget"},
+                    "widgetParameterMappings":[{"sourceRequestId":"source-request","targetProperty":"[\\"source-request\\",\\"Params\\",[\\"name\\"],\\"public-original\\"]"}]}}],
+                 "deviceBindings":[]}
                 """);
         ObjectNode scenePackage = (ObjectNode) json.readTree(templateBody.path("sceneJson").asText());
+        scenePackage.putArray("publicRequests").addObject().put("publicRequestKey", "public-original");
         scenePackage.putArray("sceneActions").addObject().putObject("config").put("actionTargetUuid", "source-child");
         templateBody.put("sceneJson", scenePackage.toString());
         var template = service.saveAsTemplateFromSnapshot(templateBody);
@@ -670,10 +676,25 @@ class Dim3dSceneServiceTest {
         assertEquals("source-child", savedDependencies.path("resources").get(0).path("id").asText());
         assertEquals("source-child", savedDependencies.path("resources").get(0).path("assetId").asText());
         assertEquals(layer, savedDependencies.path("resources").get(0).path("owners").get(0).path("ownerKey").asText());
-        assertEquals(widgetId, savedDependencies.path("dataBindings").get(0).path("owner").path("instanceId").asText());
-        assertEquals(child, savedDependencies.path("behaviors").get(0).path("config").path("actionTargetUuid").asText());
-        assertEquals(widgetId, savedDependencies.path("behaviors").get(0).path("config").path("actionTargetWidgetIds").get(0).asText());
-        assertEquals(child, json.readTree(instanceRevision.get("sceneJson").toString()).path("sceneActions").get(0).path("config").path("actionTargetUuid").asText());
+        JsonNode binding = savedDependencies.path("dataBindings").get(0);
+        assertEquals(widgetId, binding.path("owner").path("instanceId").asText());
+        JsonNode savedScene = json.readTree(instanceRevision.get("sceneJson").toString());
+        String newPublicId = savedScene.path("publicRequests").get(0).path("publicRequestKey").asText();
+        assertNotEquals("public-original", newPublicId);
+        assertEquals(newPublicId, binding.path("source").path("publicRequestKey").asText());
+        String newBindingId = binding.path("bindingKey").asText();
+        assertNotEquals("source-request", newBindingId);
+        assertEquals(newBindingId, binding.path("contentJson").path("requestSnapshot").path("id").asText());
+        JsonNode action = savedDependencies.path("behaviors").get(0).path("config");
+        assertEquals(child, action.path("actionTargetUuid").asText());
+        assertEquals(widgetId, action.path("actionTargetWidgetIds").get(0).asText());
+        assertEquals(widgetId, action.path("parameterSource").path("id").asText());
+        JsonNode mapping = action.path("widgetParameterMappings").get(0);
+        assertEquals(newBindingId, mapping.path("sourceRequestId").asText());
+        JsonNode parameter = json.readTree(mapping.path("targetProperty").asText());
+        assertEquals(newBindingId, parameter.get(0).asText());
+        assertEquals(newPublicId, parameter.get(3).asText());
+        assertEquals(child, savedScene.path("sceneActions").get(0).path("config").path("actionTargetUuid").asText());
         assertEquals(instance.get("sceneId").toString(), savedThreeD.path("streaming").path("chunks").get(0).path("sceneId").asText());
         assertEquals(instance.get("sceneId"), service.createFromTemplate(instanceBody).get("sceneId"));
         assertEquals(2L, service.page(null, null, null, null, null, null, 1, 10, null, null).getTotal());

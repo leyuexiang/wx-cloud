@@ -16,6 +16,7 @@ import java.util.*;
 public class ScenePublicationDependencyService {
     @Resource private JdbcTemplate jdbc;
     @Resource private ArtResourceManifestVerifier parser;
+    @Resource private ScenePublicationImageService images;
     private static final Set<String> FORMATS = Set.of("unity.assetbundle.v1", "model.gltf.v1", "model.glb.v1");
 
     public record Pin(String key, long resource, long revision, String hash, String manifestHash,
@@ -40,10 +41,18 @@ public class ScenePublicationDependencyService {
         List<Request> requests = new ArrayList<>();
         Set<String> keys = new HashSet<>();
         SortedSet<Long> ids = new TreeSet<>();
+        Set<Long> imageIds = new HashSet<>();
         for (JsonNode item : resources) {
             String key = field(item, "resourceKey");
             if (!item.isObject() || !key.equals(key.trim()) || key.isBlank() || key.length() > 160
-                    || !keys.add(key) || !"unity-model".equals(field(item, "kind"))) throw invalid();
+                    || !keys.add(key)) throw invalid();
+            // 普通文件由不可变的文件编号标识。模型仍通过原有发布资源绑定固定已提交修订。
+            String kind = field(item, "kind");
+            if ("image".equals(kind)) {
+                imageIds.add(ScenePublicationImageService.fileId(field(item, "assetId")));
+                continue;
+            }
+            if (!"unity-model".equals(kind)) throw invalid();
             long id = positive(field(item, "assetId"));
             Long revision = item.has("revision") ? positive(field(item, "revision")) : null;
             String hash = optionalDigest(item, "contentHash"), manifestHash = optionalDigest(item, "manifestSha256");
@@ -58,6 +67,8 @@ public class ScenePublicationDependencyService {
             ids.add(id);
         }
         if (sourcePublication != null && previous.size() != requests.size()) throw invalid();
+        if (!imageIds.isEmpty()) images.validate(imageIds, tenant);
+        if (ids.isEmpty()) return List.of();
         // 有界批量查询并按编号加锁，与资源替换串行化，避免逐条查询与锁顺序倒置。
         String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
         List<Object> arguments = new ArrayList<>(ids);

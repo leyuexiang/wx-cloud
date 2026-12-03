@@ -72,10 +72,11 @@ spring:
           order: -2
           uri: grayLb://dimensions-server
           predicates:
-            - Path=/api/operation/dim3d/scene/publication/preview,/api/operation/dim3d/scene/publication/preview/resources,/api/operation/dim3d/scene/publication/preview/file,/api/tenant/web/dim3d/scene/publication/preview,/api/tenant/web/dim3d/scene/publication/preview/resources,/api/tenant/web/dim3d/scene/publication/preview/file
+            - Path=/api/operation/dim3d/scene/publication/preview,/api/operation/dim3d/scene/publication/preview/resources,/api/operation/dim3d/scene/publication/preview/file,/api/operation/dim3d/scene/publication/preview/sceneBasic,/api/operation/dim3d/scene/publication/preview/threeD,/api/operation/dim3d/scene/publication/preview/twoD,/api/operation/dim3d/scene/publication/preview/dependenciesByinstances,/api/tenant/web/dim3d/scene/publication/preview,/api/tenant/web/dim3d/scene/publication/preview/resources,/api/tenant/web/dim3d/scene/publication/preview/file,/api/tenant/web/dim3d/scene/publication/preview/sceneBasic,/api/tenant/web/dim3d/scene/publication/preview/threeD,/api/tenant/web/dim3d/scene/publication/preview/twoD,/api/tenant/web/dim3d/scene/publication/preview/dependenciesByinstances
+            - Method=POST
           filters:
             - RemoveRequestHeader=x-bot-user
-            - RewritePath=^/api/(?:operation|tenant/web)/dim3d/(?<path>scene/publication/preview(?:/resources|/file)?)$, /admin-api/dim3d/$\{path}
+            - RewritePath=^/api/(?:operation|tenant/web)/dim3d/(?<path>scene/publication/preview(?:/(?:resources|file|sceneBasic|threeD|twoD|dependenciesByinstances))?)$, /admin-api/dim3d/$\{path}
         # 旧网页 GIS 目录地址进入三维服务的既有端别校验；只匹配两个明确的读取入口。
         - id: gis-catalog-platform-api
           order: -2
