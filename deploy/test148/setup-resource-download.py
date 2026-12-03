@@ -20,7 +20,8 @@ server {
     add_header Vary Origin always;
     add_header Access-Control-Expose-Headers "Content-Length,Content-Range,ETag" always;
     add_header Cache-Control "private, no-store" always;
-    location /wx-art-test148/resources/ {
+    # 模型与普通图片共享私有桶，只开放两个受控前缀的签名读取。
+    location ~ ^/wx-art-test148/(resources|images)/ {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:9000;
         proxy_set_header Host $http_host;

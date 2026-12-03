@@ -29,6 +29,9 @@ class ScenePublicationImageService {
     @Resource private JdbcTemplate jdbc;
     @Resource private ObjectMapper json;
     @Value("${dim3d.resource.download-region:us-east-1}") private String region;
+    @Value("${dim3d.scene-image-download.storage-endpoint:}") private String proxyStorageEndpoint;
+    @Value("${dim3d.scene-image-download.storage-bucket:}") private String proxyBucket;
+    @Value("${dim3d.scene-image-download.public-endpoint:}") private String proxyPublicEndpoint;
 
     /** 发布时验证文件号确实为当前租户可使用的图片，拒绝借场景票据读取私有上传。 */
     void validate(Set<Long> fileIds, long tenant) {
@@ -69,20 +72,37 @@ class ScenePublicationImageService {
     private Storage storage(String value) {
         try {
             JsonNode config = json.readTree(value);
-            URI uri = URI.create(config.path("endpoint").asText());
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null
-                    || uri.getRawQuery() != null || uri.getRawFragment() != null
-                    || !(uri.getPath().isEmpty() || "/".equals(uri.getPath()))) throw invalid();
-            return new Storage(MinioClient.builder().endpoint(uri.toString()).region(region)
-                    .credentials(config.path("accessKey").asText(), config.path("accessSecret").asText()).build(), config.path("bucket").asText());
+            String bucket = config.path("bucket").asText();
+            URI source = rootOrigin(config.path("endpoint").asText());
+            boolean usesProxy = "http".equalsIgnoreCase(source.getScheme());
+            URI endpoint = source;
+            if (usesProxy) {
+                // 旧文件服务仍走内部上传地址。仅为明确配对的同一对象存储和桶生成加密读取签名。
+                if (proxyStorageEndpoint.isBlank() || proxyBucket.isBlank()
+                        || !source.equals(rootOrigin(proxyStorageEndpoint)) || !bucket.equals(proxyBucket)) throw invalid();
+                endpoint = rootOrigin(proxyPublicEndpoint);
+            }
+            if (!"https".equalsIgnoreCase(endpoint.getScheme())) throw invalid();
+            return new Storage(MinioClient.builder().endpoint(endpoint.toString()).region(region)
+                    .credentials(config.path("accessKey").asText(), config.path("accessSecret").asText()).build(),
+                    bucket, usesProxy);
         } catch (Exception error) {
             throw invalid();
         }
     }
 
+    private static URI rootOrigin(String value) {
+        URI uri = URI.create(value);
+        if (uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null || !(uri.getPath().isEmpty() || "/".equals(uri.getPath()))) throw invalid();
+        return uri.resolve("/");
+    }
+
     private static String signFile(Instant expiresAt, String path, Storage storage) {
         // 租户上传目录使用随机文件名。只接受存储键，并为签名服务预留一秒时钟余量。
         if (path.isBlank() || path.startsWith("/") || path.contains("..") || path.contains("\\") || path.length() > 512) throw invalid();
+        // 配对代理只开放图片目录，不能把其他同桶对象转换成普通图片下载地址。
+        if (storage.usesProxy() && !path.matches("images/[A-Za-z0-9_-]+\\.[A-Za-z0-9]+")) throw invalid();
         int seconds = (int) Math.min(300, Duration.between(Instant.now(), expiresAt).getSeconds() - 1);
         if (seconds < 1) throw new ServiceException(401, "访问票据已失效");
         try {
@@ -103,7 +123,7 @@ class ScenePublicationImageService {
         }
     }
 
-    private record Storage(MinioClient client, String bucket) {}
+    private record Storage(MinioClient client, String bucket, boolean usesProxy) {}
 
     private static ServiceException invalid() {
         return new ServiceException(409, "发布图片引用缺失、无权访问或存储不可用");

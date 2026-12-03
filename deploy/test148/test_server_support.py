@@ -225,6 +225,7 @@ class ResourceUploadCorsTest(unittest.TestCase):
         self.assertIn('default "";', config)
         self.assertIn("ssl_certificate /trusted/cert/server.crt;", config)
         self.assertIn("limit_except GET { deny all; }", config)
+        self.assertIn("location ~ ^/wx-art-test148/(resources|images)/", config)
         self.assertIn("location / { return 404; }", config)
         self.assertNotIn("*", config)
 
