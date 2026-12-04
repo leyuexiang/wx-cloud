@@ -4,6 +4,7 @@ import cn.iocoder.wx.framework.common.exception.ServiceException;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.Resource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -33,12 +34,30 @@ public class ScenePublicationFileService {
         var grant = tickets.authorizeResources(token);
         var rows = jdbc.queryForList(SELECT + " ORDER BY b.resource_key LIMIT 257", grant.publicationId(), grant.tenant());
         if (rows.size() > 256) throw invalid();
+        return Map.of("publicationId", grant.publicationId(), "resources", project(rows, grant.tenant()));
+    }
+
+    /** 按首次激活需要的资源键查询，保留固定版本和消费者必须的完整性字段。 */
+    public List<Map<String, Object>> batch(ScenePublicationTicketService.ResourceGrant grant, Set<String> keys) {
+        if (keys.isEmpty()) return List.of();
+        if (keys.size() > 256) throw invalid();
+        String sql = SELECT.replace("b.publication_id=? AND b.tenant_id=?",
+                "b.publication_id=:publication AND b.tenant_id=:tenant") + " AND b.resource_key IN (:keys) ORDER BY b.resource_key";
+        var rows = new NamedParameterJdbcTemplate(jdbc).queryForList(sql,
+                Map.of("publication", grant.publicationId(), "tenant", grant.tenant(), "keys", keys));
+        if (rows.size() != keys.size()) throw invalid();
+        return project(rows, grant.tenant());
+    }
+
+    private List<Map<String, Object>> project(List<Map<String, Object>> rows, long tenant) {
         List<Map<String, Object>> list = new ArrayList<>(rows.size());
         for (var row : rows) {
-            JsonNode snapshot = binding(row, grant.tenant());
+            JsonNode snapshot = binding(row, tenant);
             Map<String, Object> value = new LinkedHashMap<>();
             value.put("resourceKey", row.get("resource_key"));
             value.put("resourceId", row.get("resource_id").toString());
+            value.put("assetId", row.get("resource_id").toString());
+            value.put("kind", "unity-model");
             value.put("revision", row.get("resource_revision").toString());
             value.put("contentHash", row.get("content_hash"));
             value.put("manifestSha256", row.get("manifest_sha256"));
@@ -49,7 +68,7 @@ public class ScenePublicationFileService {
             }
             list.add(value);
         }
-        return Map.of("publicationId", grant.publicationId(), "resources", list);
+        return list;
     }
 
     /** 清单 IO 不持有数据库事务，结束后再校验准入，撤销后不得继续签发新地址。 */

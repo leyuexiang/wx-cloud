@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -123,7 +124,22 @@ class GeneratedConfigTest(unittest.TestCase):
         self.assertIn("/admin-api/dim3d/", by_id["operation-dim3d-test148"]["filters"][-1])
         self.assertIn("/admin-api/dim3d/", by_id["tenant-dim3d-test148"]["filters"][-1])
         # 专用平台路由先于通用兼容路由，预览仍优先转往票据入口。
-        self.assertEqual(by_id["dim3d-ticket-preview-compat-test148"]["order"], -2)
+        preview_route = by_id["dim3d-ticket-preview-compat-test148"]
+        self.assertEqual(preview_route["order"], -2)
+        preview_paths = preview_route["predicates"][0].removeprefix("Path=").split(",")
+        rewrite = preview_route["filters"][-1].removeprefix("RewritePath=").split(", ", 1)[0]
+        route_pattern = re.compile(rewrite.replace("(?<path>", "(?P<path>"))
+        # 生成器须同时提供精确匹配和重写，防止分包预览落入要求登录的通用场景路由。
+        preview_suffixes = ("", "/resources", "/file", "/sceneBasic", "/threeD", "/twoD", "/dependenciesByinstances")
+        self.assertCountEqual(preview_paths, [
+            f"/api/{platform}/dim3d/scene/publication/preview{suffix}"
+            for platform in ("operation", "tenant/web") for suffix in preview_suffixes
+        ])
+        for path in preview_paths:
+            match = route_pattern.fullmatch(path)
+            self.assertIsNotNone(match, path)
+            self.assertEqual(match.group("path"), path[path.index("/scene/") + 1:])
+        self.assertIsNone(route_pattern.fullmatch("/api/operation/dim3d/scene/publication/preview/unlisted"))
         for platform, prefix in (("operation", "/api/operation"), ("tenant", "/api/tenant/web")):
             platform_route = by_id[f"{platform}-dim3d-platform-test148"]
             self.assertEqual(platform_route["order"], -1)
@@ -209,6 +225,7 @@ class ResourceUploadCorsTest(unittest.TestCase):
         self.assertIn('default "";', config)
         self.assertIn("ssl_certificate /trusted/cert/server.crt;", config)
         self.assertIn("limit_except GET { deny all; }", config)
+        self.assertIn("location ~ ^/wx-art-test148/(resources|images)/", config)
         self.assertIn("location / { return 404; }", config)
         self.assertNotIn("*", config)
 

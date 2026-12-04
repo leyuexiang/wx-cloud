@@ -57,6 +57,8 @@ class ScenePublicationServiceTest {
         for (String sql : referenceSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
         jdbc.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,resource_scope VARCHAR(32),tenant_id VARCHAR(20),resource_type VARCHAR(20),current_revision BIGINT,del_flag CHAR,content_state VARCHAR(16))");
         jdbc.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,committed_revision BIGINT,resource_scope VARCHAR(32),tenant_id VARCHAR(20),status VARCHAR(16),after_snapshot LONGTEXT)");
+        jdbc.execute("CREATE TABLE wx_infra_file(id BIGINT PRIMARY KEY,config_id BIGINT,tenant_id BIGINT,visibility_scope VARCHAR(32),path VARCHAR(512),type VARCHAR(128),size INT,deleted INT DEFAULT 0)");
+        jdbc.execute("CREATE TABLE wx_infra_file_config(id BIGINT PRIMARY KEY,storage INT,config VARCHAR(4096),deleted INT DEFAULT 0)");
         access = mock(ArtResourceAccess.class);
         when(access.actor()).thenReturn(new ArtResourceAccess.Actor(2, 2));
         var target = new ScenePublicationService();
@@ -65,6 +67,9 @@ class ScenePublicationServiceTest {
         var dependencies = new ScenePublicationDependencyService();
         ReflectionTestUtils.setField(dependencies, "jdbc", jdbc);
         ReflectionTestUtils.setField(dependencies, "parser", new ArtResourceManifestVerifier());
+        var images = new ScenePublicationImageService();
+        ReflectionTestUtils.setField(images, "jdbc", jdbc);
+        ReflectionTestUtils.setField(dependencies, "images", images);
         ReflectionTestUtils.setField(target, "dependencies", dependencies);
         var factory = new ProxyFactory(target);
         factory.addAdvice(new TransactionInterceptor(new DataSourceTransactionManager(data), new AnnotationTransactionAttributeSource()));
@@ -225,6 +230,21 @@ class ScenePublicationServiceTest {
         var restored = service.rollback(first.get("publicationId").toString(), "restore-resource");
         assertNotEquals(first.get("publicationId"), restored.get("publicationId"));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_scene_publication_resource WHERE resource_revision=1", Integer.class));
+    }
+
+    /** 图片通过可信文件号进入固定快照。跨租户与私有上传继续被拒绝。 */
+    @Test void publicationAcceptsBoundImageButRejectsAnotherTenantsImage() {
+        jdbc.update("INSERT INTO wx_infra_file_config(id,storage,config) VALUES(?,?,?)", 1L, 20, "{}");
+        jdbc.update("INSERT INTO wx_infra_file(id,config_id,tenant_id,visibility_scope,path,type,size) VALUES(?,?,?,?,?,?,?)",
+                51L, 1L, 2L, "TENANT", "images/test-a.png", "image/png", 100);
+        jdbc.update("INSERT INTO wx_infra_file(id,config_id,tenant_id,visibility_scope,path,type,size) VALUES(?,?,?,?,?,?,?)",
+                52L, 1L, 3L, "TENANT", "images/test-b.png", "image/png", 100);
+        dependencies("[{\"resourceKey\":\"preview-image\",\"assetId\":\"51\",\"kind\":\"image\"}]");
+        var publication = service.publish("101", 1, "publication-image");
+        assertEquals(publication.get("publicationId"), service.current("101").get("publicationId"));
+        dependencies("[{\"resourceKey\":\"another-image\",\"assetId\":\"52\",\"kind\":\"image\"}]");
+        assertEquals(409, assertThrows(ServiceException.class, () -> service.publish("101", 1, "foreign-image")).getCode());
+        assertEquals(publication.get("publicationId"), service.current("101").get("publicationId"));
     }
 
     @Test void referenceWriteFailureRollsBackNewPointerAndAudit() throws Exception {

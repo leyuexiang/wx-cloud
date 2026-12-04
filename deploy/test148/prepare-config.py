@@ -137,18 +137,22 @@ for service, (module, port) in MODULES.items():
                      "predicates": ["Path=/dimensions/ws,/dimensions/ws/**"],
                      "filters": ["RemoveRequestHeader=x-bot-user"]},
                 ])
-                # 票据消费的兼容别名优先于登录场景路由，仍转入原匿名控制器。
+                # 由同一清单生成精确路径和重写规则，保证分包请求优先交给发布票据校验。
+                preview_actions = ("resources", "file", "sceneBasic", "threeD", "twoD", "dependenciesByinstances")
+                preview_suffixes = ("", *(f"/{action}" for action in preview_actions))
                 preview_paths = [
                     f"/api/{platform}/dim3d/scene/publication/preview{suffix}"
                     for platform in ("operation", "tenant/web")
-                    for suffix in ("", "/resources", "/file")
+                    for suffix in preview_suffixes
                 ]
+                preview_pattern = "|".join(preview_actions)
                 routes.append({
                     "id": "dim3d-ticket-preview-compat-test148", "order": -2,
                     "uri": f"http://127.0.0.1:{upstream}",
                     "predicates": ["Path=" + ",".join(preview_paths)],
                     "filters": ["RemoveRequestHeader=x-bot-user",
-                                r"RewritePath=^/api/(?:operation|tenant/web)/dim3d/(?<path>scene/publication/preview(?:/resources|/file)?)$, /admin-api/dim3d/$\{path}"],
+                                rf"RewritePath=^/api/(?:operation|tenant/web)/dim3d/(?<path>scene/publication/preview(?:/(?:{preview_pattern}))?)$, "
+                                r"/admin-api/dim3d/$\{path}"],
                 })
                 for platform, public_prefix in (("operation", "/api/operation"), ("tenant", "/api/tenant/web")):
                     public_root = f"{public_prefix}/dim3d"
