@@ -497,7 +497,7 @@ public class Dim3dSceneService {
         return shared.get(0);
     }
 
-    /** 分页读取运营快照摘要，租户只看上线记录，来源场景和四包正文继续受原权限保护。 */
+    /** 分页读取运营快照摘要。成功应用前由专用接口另行检查发布版本，分页不会加载正文。 */
     public PageResult<Map<String, Object>> templatePage(String name, String type, String category, String status, Integer number, Integer size) {
         var actor = access.actor();
         long owner = access.templateCatalogOwner();
@@ -560,6 +560,29 @@ public class Dim3dSceneService {
         var rows = jdbc.queryForList("SELECT id,template_name,template_desc,template_type,category,resource_belong,cover_image_id,template_file_id,status,template_scene_id,update_time,record_kind,scene_type,save_scope"
                 + where + order + ", record_kind LIMIT ? OFFSET ?", parameters.toArray());
         return new PageResult<>(rows.stream().map(this::combinedTemplateSummary).toList(), total);
+    }
+
+    /**
+     * 按运营目录的当前发布指针读取快照。一次联接固定目录、版本和修订，
+     * 避免上下线或发布切换发生在多次查询之间时混用不同版本和状态。
+     */
+    public Map<String, Object> templateApplication(String id) {
+        var consumer = access.actor();
+        long owner = access.templateCatalogOwner();
+        var rows = jdbc.queryForList("""
+                SELECT r.*, t.template_name, t.scene_type
+                FROM wx_3d_scene_template t
+                JOIN wx_3d_scene_template_version v ON v.tenant_id=t.tenant_id AND v.template_id=t.id
+                    AND v.template_scene_id=t.template_scene_id AND v.version_no=t.published_version_no AND v.status='READY'
+                JOIN wx_3d_scene_revision r ON r.tenant_id=t.tenant_id AND r.scene_id=t.template_scene_id
+                    AND r.revision_no=v.revision_no
+                WHERE t.id=? AND t.tenant_id=? AND t.deleted=0 AND t.status='ONLINE'
+                """, requireId(id), owner);
+        if (rows.size() != 1) throw new ServiceException(404, "模板已下线或发布快照不可用");
+        var row = rows.get(0);
+        // 共享正文仍按模板所有者读取。无需变更请求的登录租户或访问来源场景详情。
+        return Map.of("sceneId", row.get("scene_id").toString(), "name", row.get("template_name"),
+                "sceneType", row.get("scene_type"), "publishedRevision", revision(new ArtResourceAccess.Actor(consumer.user(), owner), row));
     }
 
     /** 查询快照模板详情并回读独立四包；来源场景只返回身份，不暴露其当前正文。 */

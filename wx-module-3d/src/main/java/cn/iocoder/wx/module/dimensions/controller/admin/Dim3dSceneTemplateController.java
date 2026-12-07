@@ -38,6 +38,13 @@ public class Dim3dSceneTemplateController {
         return CommonResult.success(service.templatePage(templateName, templateType, category, status, pageNum, pageSize));
     }
 
+    /** 编辑器确认应用后按运营模板目录编号读取可用发布版本，独立于普通场景和模板管理详情。 */
+    @GetMapping("/template/application/{id}")
+    @PreAuthorize("isAuthenticated() and (@artResourceAccess.canReadTenantTemplateCatalog() or @ss.hasAnyRoles('super_admin','tenant_admin'))")
+    public CommonResult<Map<String, Object>> templateApplication(@PathVariable String id) {
+        return CommonResult.success(service.templateApplication(id));
+    }
+
     @GetMapping("/template/info/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
     public CommonResult<Map<String, Object>> templateInfo(@PathVariable String id,
                                                          @RequestParam(defaultValue = "true") boolean includeRevision) {

@@ -98,16 +98,21 @@ class Dim3dTemplateControllerContractTest {
                         assertDoesNotThrow(() -> resources.templatePage(null, null, null, null, null, null, null, null, null, false));
                         assertDoesNotThrow(() -> resources.templatePage(null, null, null, null, null, null, null, null, null, true));
                         assertDoesNotThrow(() -> snapshots.templatePage(null, null, null, null, null, null));
+                        // 普通租户可消费发布快照，管理详情仍要求既有管理角色。
+                        assertDoesNotThrow(() -> snapshots.templateApplication("42"));
+                        assertThrows(AccessDeniedException.class, () -> snapshots.templateInfo("42", false));
                         login(1L);
                         assertThrows(AccessDeniedException.class,
                                 () -> resources.templatePage(null, null, null, null, null, null, null, null, null, false));
                         assertThrows(AccessDeniedException.class,
                                 () -> snapshots.templatePage(null, null, null, null, null, null));
+                        assertThrows(AccessDeniedException.class, () -> snapshots.templateApplication("42"));
                         var permissions = context.getBean(SecurityFrameworkService.class);
                         when(permissions.hasPermission("dim3d:template:query")).thenReturn(true);
                         when(permissions.hasAnyRoles("super_admin", "tenant_admin")).thenReturn(true);
                         assertDoesNotThrow(() -> resources.templatePage(null, null, null, null, null, null, null, null, null, true));
                         assertDoesNotThrow(() -> snapshots.templatePage(null, null, null, null, null, null));
+                        assertDoesNotThrow(() -> snapshots.templateApplication("42"));
                     } finally {
                         SecurityContextHolder.clearContext();
                         TenantContextHolder.clear();

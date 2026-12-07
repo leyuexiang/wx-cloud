@@ -2,6 +2,8 @@ package cn.iocoder.wx.module.dimensions.service;
 
 import cn.iocoder.wx.framework.common.exception.ServiceException;
 import cn.iocoder.wx.framework.common.pojo.CommonResult;
+import cn.iocoder.wx.framework.web.core.handler.GlobalExceptionHandler;
+import cn.iocoder.wx.module.dimensions.controller.admin.Dim3dSceneTemplateController;
 import cn.iocoder.wx.module.system.api.dict.DictDataApi;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -16,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import java.nio.file.Files;
@@ -25,6 +28,8 @@ import java.util.List;
 import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
 /** 真实SQL与事务代理检查并发保存、租约和身份边界，不依赖服务器测试账号。 */
 class Dim3dSceneServiceTest {
@@ -552,6 +557,62 @@ class Dim3dSceneServiceTest {
         assertEquals(0, service.templatePage(null, null, null, null, 1, 10).getTotal());
         assertEquals(4, jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_scene_template_audit", Integer.class));
         assertEquals(sourceId, service.info(sourceId).get("sceneId"));
+    }
+
+    /** 租户从专用路由读取运营发布四包，普通详情与下线模板仍按原边界拒绝。 */
+    @Test void tenantReadsOnlyOnlinePublishedTemplateThroughApplicationRoute() throws Exception {
+        String sourceId = create();
+        var body = saveBody(sourceId, "unused").put("sourceSceneId", sourceId).put("sourceRevisionNo", 1)
+                .put("requestId", "template-application").put("templateName", "可应用模板")
+                .put("templateType", "INDUSTRY").put("category", "测试").put("saveScope", "all");
+        var created = service.saveAsTemplateFromSnapshot(body);
+        String templateId = created.get("templateId").toString();
+        String templateSceneId = created.get("templateSceneId").toString();
+        // 模拟模板场景的编辑指针领先于发布版本，确认只沿发布指针取正文。
+        jdbc.update("UPDATE wx_3d_scene SET current_revision=2 WHERE id=?", Long.parseLong(templateSceneId));
+        var controller = new Dim3dSceneTemplateController();
+        ReflectionTestUtils.setField(controller, "service", service);
+        var mvc = MockMvcBuilders.standaloneSetup(controller)
+                .setControllerAdvice(new GlobalExceptionHandler("test", null))
+                .build();
+        String route = "/dim3d/tenant/scene/template/application/{id}";
+        var consumer = new ArtResourceAccess.Actor(5, 3);
+        when(access.actor()).thenReturn(consumer);
+
+        mvc.perform(get(route, templateId))
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.sceneId").value(templateSceneId))
+                .andExpect(jsonPath("$.data.publishedRevision.revisionNo").value(1))
+                .andExpect(jsonPath("$.data.publishedRevision.sceneJson").isString())
+                .andExpect(jsonPath("$.data.publishedRevision.threeDJson").isString())
+                .andExpect(jsonPath("$.data.publishedRevision.twoDJson").isString())
+                .andExpect(jsonPath("$.data.publishedRevision.dependenciesJson").isString())
+                .andExpect(jsonPath("$.data.currentRevision").doesNotExist());
+        assertEquals(404, assertThrows(ServiceException.class, () -> service.info(templateSceneId)).getCode());
+        assertEquals(404, assertThrows(ServiceException.class, () -> service.info(sourceId)).getCode());
+        mvc.perform(get(route, sourceId)).andExpect(jsonPath("$.code").value(404));
+
+        // 已上线的目录也必须有可用发布指针，并且必须属于设置中的运营租户。
+        long directoryId = Long.parseLong(templateId);
+        jdbc.update("UPDATE wx_3d_scene_template SET published_version_no=NULL WHERE id=?", directoryId);
+        mvc.perform(get(route, templateId)).andExpect(jsonPath("$.code").value(404));
+        jdbc.update("UPDATE wx_3d_scene_template SET published_version_no=1 WHERE id=?", directoryId);
+        jdbc.update("UPDATE wx_3d_scene_template_version SET status='DRAFT' WHERE template_id=?", directoryId);
+        mvc.perform(get(route, templateId)).andExpect(jsonPath("$.code").value(404));
+        jdbc.update("UPDATE wx_3d_scene_template_version SET status='READY' WHERE template_id=?", directoryId);
+        when(access.templateCatalogOwner()).thenReturn(1L);
+        mvc.perform(get(route, templateId)).andExpect(jsonPath("$.code").value(404));
+        when(access.templateCatalogOwner()).thenReturn(2L);
+
+        // 目录已经显示在浏览器时，拖拽也要按后端的最新上线和删除状态判断。
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(2, 2));
+        service.changeTemplateStatus(templateId, "OFFLINE");
+        when(access.actor()).thenReturn(consumer);
+        mvc.perform(get(route, templateId)).andExpect(jsonPath("$.code").value(404));
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(2, 2));
+        service.removeTemplate(templateId);
+        when(access.actor()).thenReturn(consumer);
+        mvc.perform(get(route, templateId)).andExpect(jsonPath("$.code").value(404));
     }
 
     @Test void snapshotMetadataEditUpdatesDirectoryAndSceneWithoutRewritingPublishedRevision() {
