@@ -497,28 +497,37 @@ public class Dim3dSceneService {
         return shared.get(0);
     }
 
-    /** 查询当前租户的快照模板目录，目录只返回摘要，不把四包正文带入分页结果。 */
+    /** 分页读取运营快照摘要，租户只看上线记录，来源场景和四包正文继续受原权限保护。 */
     public PageResult<Map<String, Object>> templatePage(String name, String type, String category, String status, Integer number, Integer size) {
         var actor = access.actor();
+        long owner = access.templateCatalogOwner();
+        boolean onlineOnly = actor.tenant() != owner;
         number = number == null ? 1 : number; size = size == null ? 10 : size;
         if (number < 1 || size < 1 || size > 100) throw bad("分页范围无效");
         StringBuilder where = new StringBuilder(" FROM wx_3d_scene_template WHERE tenant_id=? AND deleted=0");
-        List<Object> parameters = new ArrayList<>(); parameters.add(actor.tenant());
+        List<Object> parameters = new ArrayList<>(); parameters.add(owner);
         if (name != null && !name.isBlank()) { where.append(" AND template_name LIKE ?"); parameters.add("%" + name + "%"); }
         if (type != null && !type.isBlank()) { where.append(" AND template_type=?"); parameters.add(normalizeTemplateType(type)); }
         if (category != null && !category.isBlank()) { where.append(" AND category=?"); parameters.add(category); }
-        if (status != null && !status.isBlank()) { where.append(" AND status=?"); parameters.add(status); }
-        Long total = jdbc.queryForObject("SELECT COUNT(*)" + where, Long.class, parameters.toArray());
-        parameters.add(size); parameters.add((number - 1) * size);
-        var rows = jdbc.queryForList("SELECT id,template_scene_id,source_scene_id,template_name,template_desc,template_type,scene_type,category,resource_belong,save_scope,cover_asset_id,status,update_time" + where + " ORDER BY update_time DESC,id DESC LIMIT ? OFFSET ?", parameters.toArray());
-        return new PageResult<>(rows.stream().map(this::templateSummary).toList(), total == null ? 0L : total);
+        Dim3dFileTemplateService.appendCatalogStatus(where, parameters, onlineOnly, status);
+        long total = jdbc.queryForObject("SELECT COUNT(*)" + where, Long.class, parameters.toArray());
+        long offset = (number - 1L) * size;
+        if (offset >= total) return new PageResult<>(List.of(), total);
+        parameters.add(size); parameters.add(offset);
+        String sourceColumn = onlineOnly ? "NULL AS source_scene_id" : "source_scene_id";
+        var rows = jdbc.queryForList("SELECT id,template_scene_id," + sourceColumn
+                + ",template_name,template_desc,template_type,scene_type,category,resource_belong,save_scope,cover_asset_id,status,update_time"
+                + where + " ORDER BY update_time DESC,id DESC LIMIT ? OFFSET ?", parameters.toArray());
+        return new PageResult<>(rows.stream().map(this::templateSummary).toList(), total);
     }
 
-    /** 兼容旧 /dim3d/template/page：在同一分页中投影旧文件型模板和场景快照模板。 */
+    /** 合并文件型与快照模板时，两张表使用同一个运营租户和上下线可见范围。 */
     public PageResult<Map<String, Object>> templatePageCombined(String name, String type, String category, String resourceBelong,
                                                                 String status, Integer number, Integer size,
                                                                 String orderByColumn, String isAsc) {
         var actor = access.actor();
+        long owner = access.templateCatalogOwner();
+        boolean onlineOnly = actor.tenant() != owner;
         number = number == null ? 1 : number; size = size == null ? 10 : size;
         if (number < 1 || size < 1 || size > 100) throw bad("分页范围无效");
         String normalizedType = normalizeTemplateType(type);
@@ -537,12 +546,12 @@ public class Dim3dSceneService {
                 FROM wx_3d_scene_template WHERE deleted=0 AND tenant_id=?
                 """;
         StringBuilder where = new StringBuilder(" FROM (" + old + " UNION ALL " + snapshot + ") t WHERE 1=1");
-        List<Object> parameters = new ArrayList<>(); parameters.add(Long.toString(actor.tenant())); parameters.add(actor.tenant());
+        List<Object> parameters = new ArrayList<>(); parameters.add(Long.toString(owner)); parameters.add(owner);
         if (name != null && !name.isBlank()) { where.append(" AND template_name LIKE ?"); parameters.add("%" + name + "%"); }
         if (normalizedType != null && !normalizedType.isBlank()) { where.append(" AND template_type=?"); parameters.add(normalizedType); }
         if (category != null && !category.isBlank()) { where.append(" AND category=?"); parameters.add(category); }
         if (resourceBelong != null && !resourceBelong.isBlank()) { where.append(" AND resource_belong=?"); parameters.add(resourceBelong); }
-        if (status != null && !status.isBlank()) { where.append(" AND status=?"); parameters.add(status); }
+        Dim3dFileTemplateService.appendCatalogStatus(where, parameters, onlineOnly, status);
         long total = jdbc.queryForObject("SELECT COUNT(*)" + where, Long.class, parameters.toArray());
         long offset = (number - 1L) * size;
         if (offset >= total) return new PageResult<>(List.of(), total);
@@ -1237,7 +1246,9 @@ public class Dim3dSceneService {
     private Map<String, Object> templateSummary(Map<String, Object> row) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", row.get("id").toString()); out.put("templateId", row.get("id").toString()); out.put("templateSceneId", row.get("template_scene_id").toString());
-        out.put("sourceSceneId", row.get("source_scene_id").toString()); out.put("templateName", row.get("template_name"));
+        // 运营目录及有权读取详情的租户保留来源身份，公共模板摘要不投影来源草稿编号。
+        if (row.get("source_scene_id") != null) out.put("sourceSceneId", row.get("source_scene_id").toString());
+        out.put("templateName", row.get("template_name"));
         out.put("templateDesc", row.get("template_desc")); out.put("templateType", row.get("template_type"));
         out.put("sceneType", row.get("scene_type")); out.put("category", row.get("category"));
         out.put("resourceBelong", row.get("resource_belong")); out.put("saveScope", row.get("save_scope"));

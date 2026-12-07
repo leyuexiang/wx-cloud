@@ -44,6 +44,8 @@ class Dim3dFileTemplateServiceTest {
         jdbc.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,resource_scope VARCHAR(32),content_state VARCHAR(16))");
         access = mock(ArtResourceAccess.class);
         when(access.actor()).thenReturn(new ArtResourceAccess.Actor(7001, 41));
+        when(access.isPlatformTenant(41)).thenReturn(true);
+        when(access.templateCatalogOwner()).thenReturn(41L);
         service = new Dim3dFileTemplateService();
         ReflectionTestUtils.setField(service, "jdbc", jdbc);
         ReflectionTestUtils.setField(service, "access", access);
@@ -52,6 +54,17 @@ class Dim3dFileTemplateServiceTest {
 
     @AfterEach
     void closeDatabase() { jdbc.execute("SHUTDOWN"); }
+
+    /** 普通租户即使能进入业务方法，也必须在分配编号和写库前被拒绝。 */
+    @Test
+    void tenantCannotCreateFileTemplate() {
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(7001, 62));
+        var mapper = mock(Dim3dTemplateMapper.class);
+        ReflectionTestUtils.setField(service, "templateMapper", mapper);
+
+        assertEquals(403, assertThrows(ServiceException.class, () -> service.create(template())).getCode());
+        verifyNoInteractions(mapper);
+    }
 
     /** 通过原目录映射执行真实新增，验证自增身份、模板类型转换及可信审计。 */
     @Test
@@ -86,6 +99,28 @@ class Dim3dFileTemplateServiceTest {
         assertEquals(List.of(30L, 20L), page.getList().stream().map(Dim3dTemplate::getId).toList());
         assertEquals(400, assertThrows(ServiceException.class,
                 () -> service.page(null, null, null, null, null, 1, 10, "tenantId", "asc")).getCode());
+    }
+
+    /** 租户可以分页浏览运营模板，上下线及删除范围要先于计数和排序执行。 */
+    @Test
+    void tenantPageReturnsOnlyOnlinePlatformTemplates() {
+        insert(10L, "运营上线一", "41", "0");
+        insert(20L, "运营下线", "41", "0");
+        insert(30L, "运营上线二", "41", "0");
+        insert(40L, "租户自有", "62", "0");
+        insert(50L, "运营已删除", "41", "1");
+        jdbc.update("UPDATE wx_3d_template SET status='ONLINE',create_by=7001,update_by=7002 WHERE id<>20");
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(8001, 62));
+
+        var first = service.page(null, null, null, null, null, 1, 1, "id", "asc");
+        var second = service.page(null, null, null, null, "ONLINE", 2, 1, "id", "asc");
+        assertEquals(2L, first.getTotal());
+        assertEquals(2L, second.getTotal());
+        assertEquals(10L, first.getList().get(0).getId());
+        assertEquals(30L, second.getList().get(0).getId());
+        assertNull(first.getList().get(0).getCreateBy());
+        assertNull(first.getList().get(0).getUpdateBy());
+        assertEquals(0L, service.page(null, null, null, null, "OFFLINE", 1, 10, null, null).getTotal());
     }
 
     /** 编辑保留未提交字段，状态重放保留审计，逻辑删除保留已保存的文件关联。 */

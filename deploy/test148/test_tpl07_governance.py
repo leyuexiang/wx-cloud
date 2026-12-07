@@ -4,7 +4,7 @@ import unittest
 
 
 ROOT = Path(__file__).parents[2]
-CONTROLLER = ROOT / "wx-module-3d/src/main/java/cn/iocoder/wx/module/dimensions/controller/admin/Dim3dSceneController.java"
+CONTROLLER = ROOT / "wx-module-3d/src/main/java/cn/iocoder/wx/module/dimensions/controller/admin/Dim3dSceneTemplateController.java"
 SERVICE = ROOT / "wx-module-3d/src/main/java/cn/iocoder/wx/module/dimensions/service/Dim3dSceneService.java"
 
 
@@ -19,7 +19,8 @@ class Tpl07GovernanceTest(unittest.TestCase):
         self.assertIn("saveAsTemplateFromSnapshot", self.controller)
 
     def test_template_governance_excludes_viewer_role(self):
-        for endpoint in ("templatePage", "templateInfo", "templateStatus", "removeTemplate"):
+        # 公共列表由独立规则开放，治理操作仍需管理角色。
+        for endpoint in ("templateInfo", "templateStatus", "removeTemplate"):
             position = self.controller.index(endpoint)
             prefix = self.controller[max(0, position - 180):position]
             self.assertIn("super_admin','tenant_admin", prefix, endpoint)

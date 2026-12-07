@@ -17,7 +17,8 @@ API = load('data08_api', 'verify-data08-isolation-service.py')
 VERIFY = load('data08_db', 'verify-data08-db.py')
 ROUNDTRIP = load('data08_roundtrip', 'verify-data08-roundtrip.py')
 SYSTEM = 'http://127.0.0.1:48181/admin-api'
-SCENE = 'http://127.0.0.1:48093/admin-api'
+# 隔离脚本直连三维服务，使用网关正常转发后的运营端路径。
+SCENE = 'http://127.0.0.1:48093/admin-api/dim3d/operation/scene'
 ARGS = Namespace(host='127.0.0.1', port=3306, user='root', database='wx_editor_data08',
                  password_env=None, mysql_container='mysql8')
 KEYS = ('sceneJson', 'threeDJson', 'twoDJson', 'dependenciesJson')
@@ -65,12 +66,12 @@ def main():
             'dictType': 'dim3d_template_industry', 'label': 'DATA08隔离分类',
             'value': category, 'sort': 0, 'status': 0,
         })
-        created = call(SCENE, '/dim3d/scene/add', 'POST', {
+        created = call(SCENE, '/add', 'POST', {
             'name': 'DATA08模板正文复用', 'sceneType': 'local3d',
         })
         source = created['sceneId']
         scene_ids.append(source)
-        revision = call(SCENE, '/dim3d/scene/info/' + source)['currentRevision']
+        revision = call(SCENE, '/info/' + source)['currentRevision']
         packages = {key: revision[key] for key in KEYS}
         tree = json.loads(packages['threeDJson'])
         tree['components'] = [{'instanceId': 'root', 'objectType': 'group', 'sortNo': 0}]
@@ -81,32 +82,32 @@ def main():
                           'rotation': [0, 0, 0], 'scale': [1, 1, 1]},
         } for index in range(256))
         packages['threeDJson'] = json.dumps(tree, separators=(',', ':'))
-        lock = call(SCENE, '/dim3d/scene/lock/' + source + '?clientKey=' + client, 'POST')
-        call(SCENE, '/dim3d/scene/saveAll', 'PUT', {
+        lock = call(SCENE, '/lock/' + source + '?clientKey=' + client, 'POST')
+        call(SCENE, '/saveAll', 'PUT', {
             **packages, 'sceneId': source, 'schemaVersion': 1, 'baseRevisionNo': 1,
             'requestId': uuid.uuid4().hex, 'lockToken': lock['lockToken'],
         })
-        template = call(SCENE, '/dim3d/scene/saveAsTemplateFromSnapshot', 'POST', {
+        template = call(SCENE, '/saveAsTemplateFromSnapshot', 'POST', {
             **packages, 'sourceSceneId': source, 'sourceRevisionNo': 2,
             'requestId': uuid.uuid4().hex, 'name': 'DATA08模板正文复用',
             'templateType': 'INDUSTRY', 'category': category, 'saveScope': 'all', 'schemaVersion': 1,
         })
         template_id = template['templateId']
         template_scene = template['templateSceneId']
-        template_revision = call(SCENE, '/dim3d/scene/template/info/' + template_id)['currentRevision']
+        template_revision = call(SCENE, '/template/info/' + template_id)['currentRevision']
         check('模板完整四包回读', all(template_revision[key] == packages[key] for key in KEYS))
         references = VERIFY.mysql(ARGS,
             'SELECT content_id FROM wx_3d_scene_revision WHERE tenant_id=1 AND '
             f'((scene_id={int(source)} AND revision_no=2) OR (scene_id={int(template_scene)} AND revision_no=1))')
         check('模板与来源相同正文复用', len(references) == 2 and len({row[0] for row in references}) == 1)
-        instance = call(SCENE, '/dim3d/scene/fromTemplate', 'POST', {
+        instance = call(SCENE, '/fromTemplate', 'POST', {
             'templateSceneId': template_scene, 'name': 'DATA08模板独立实例', 'requestId': uuid.uuid4().hex,
             # 混合模板创建实例时，显式传入来源场景类型。
             'targetSceneType': template['sceneType'],
         })
         instance_id = instance['sceneId']
         scene_ids.append(instance_id)
-        instance_revision = call(SCENE, '/dim3d/scene/info/' + instance_id)['currentRevision']
+        instance_revision = call(SCENE, '/info/' + instance_id)['currentRevision']
         copied_tree = json.loads(instance_revision['threeDJson'])
         copied = copied_tree['components']
         ids = {item['instanceId'] for item in copied}
@@ -115,14 +116,14 @@ def main():
         copied_tree['components'][1]['transform']['position'][0] = 99
         edited = {key: instance_revision[key] for key in KEYS}
         edited['threeDJson'] = json.dumps(copied_tree, separators=(',', ':'))
-        instance_lock = call(SCENE, '/dim3d/scene/lock/' + instance_id + '?clientKey=' + client, 'POST')
-        call(SCENE, '/dim3d/scene/saveAll', 'PUT', {
+        instance_lock = call(SCENE, '/lock/' + instance_id + '?clientKey=' + client, 'POST')
+        call(SCENE, '/saveAll', 'PUT', {
             **edited, 'sceneId': instance_id, 'schemaVersion': 1, 'baseRevisionNo': 1,
             'requestId': uuid.uuid4().hex, 'lockToken': instance_lock['lockToken'],
         })
-        reopened = call(SCENE, '/dim3d/scene/info/' + instance_id)['currentRevision']
+        reopened = call(SCENE, '/info/' + instance_id)['currentRevision']
         check('实例第二版独立保存', reopened['threeDJson'] == edited['threeDJson'])
-        after = call(SCENE, '/dim3d/scene/template/info/' + template_id)['currentRevision']
+        after = call(SCENE, '/template/info/' + template_id)['currentRevision']
         check('实例编辑后模板正文保持一致', all(after[key] == template_revision[key] for key in KEYS))
         report.update({
             'sourceSceneId': source, 'templateId': template_id, 'templateSceneId': template_scene,
@@ -134,11 +135,11 @@ def main():
     finally:
         cleanup = []
         for scene_id in reversed(scene_ids):
-            call(SCENE, '/dim3d/scene/unlock/' + scene_id + '?clientKey=' + client, 'DELETE')
-            call(SCENE, '/dim3d/scene/remove/' + scene_id, 'DELETE')
+            call(SCENE, '/unlock/' + scene_id + '?clientKey=' + client, 'DELETE')
+            call(SCENE, '/remove/' + scene_id, 'DELETE')
             cleanup.append(scene_id)
         if template_id:
-            call(SCENE, '/dim3d/scene/template/remove/' + template_id, 'DELETE')
+            call(SCENE, '/template/remove/' + template_id, 'DELETE')
         if dict_id:
             call(SYSTEM, '/system/dict-data/delete?id=' + str(dict_id), 'DELETE')
         if type_id:

@@ -18,7 +18,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** 文件型模板目录按认证租户查询，写入保留原模板文件身份和受管资源边界。 */
+/** 文件型模板目录读取运营租户，详情与维护按认证租户限制。 */
 @Service
 public class Dim3dFileTemplateService {
     /** 文件型及合并目录共用业务列白名单。 */
@@ -35,6 +35,8 @@ public class Dim3dFileTemplateService {
     /** 沿用文件型目录自增编号，新增状态及审计字段只取服务端可信值。 */
     public Long create(Dim3dTemplate template) {
         var actor = access.actor();
+        // 即使租户角色误配了新增权限，也必须通过可信运营租户校验才允许写入。
+        if (!access.isPlatformTenant(actor.tenant())) throw new ServiceException(403, "仅运营端可以创建模板");
         normalizeWriteType(template);
         template.setTenantId(Long.toString(actor.tenant()));
         template.setCreateBy(actor.user());
@@ -68,26 +70,32 @@ public class Dim3dFileTemplateService {
         return find(id, access.actor(), false);
     }
 
-    /** 计数和分页共用租户、逻辑删除及业务筛选，空页跳过目录读取。 */
+    /** 计数与分页共用运营目录筛选，跨租户只返回上线摘要并省略操作人。 */
     public PageResult<Dim3dTemplate> page(String name, String type, String category, String belong, String status,
                                          Integer number, Integer size, String orderByColumn, String direction) {
         var actor = access.actor();
+        long owner = access.templateCatalogOwner();
+        boolean onlineOnly = actor.tenant() != owner;
         int limit = size == null || size < 1 ? 10 : Math.min(size, 200);
         long offset = number == null || number < 1 ? 0 : (number - 1L) * limit;
         String order = orderBy(orderByColumn, direction);
         StringBuilder where = new StringBuilder(" FROM wx_3d_template WHERE tenant_id=? AND del_flag='0'");
         List<Object> args = new ArrayList<>();
-        args.add(Long.toString(actor.tenant()));
+        args.add(Long.toString(owner));
         if (StringUtils.hasText(name)) { where.append(" AND template_name LIKE ?"); args.add("%" + name + "%"); }
         if (StringUtils.hasText(type)) { where.append(" AND template_type=?"); args.add(Dim3dSceneService.normalizeTemplateType(type)); }
         if (StringUtils.hasText(category)) { where.append(" AND category=?"); args.add(category); }
         if (StringUtils.hasText(belong)) { where.append(" AND resource_belong=?"); args.add(belong); }
-        if (StringUtils.hasText(status)) { where.append(" AND status=?"); args.add(status); }
+        appendCatalogStatus(where, args, onlineOnly, status);
         long total = jdbc.queryForObject("SELECT COUNT(*)" + where, Long.class, args.toArray());
         if (offset >= total) return new PageResult<>(List.of(), total);
         args.add(limit);
         args.add(offset);
-        var rows = jdbc.query("SELECT *" + where + order + " LIMIT ? OFFSET ?", ROW, args.toArray());
+        // 摘要不读取运营人员编号，响应组装也无需发起跨租户用户查询。
+        String columns = onlineOnly
+                ? "id,template_name,template_desc,template_type,category,resource_belong,cover_image_id,template_file_id,status,create_time,update_time"
+                : "*";
+        var rows = jdbc.query("SELECT " + columns + where + order + " LIMIT ? OFFSET ?", ROW, args.toArray());
         return new PageResult<>(rows, total);
     }
 
@@ -130,6 +138,15 @@ public class Dim3dFileTemplateService {
 
     static String orderBy(String column, String direction) {
         return Dim3dCatalogOrder.sql(SORT_COLUMNS, column, direction, "模板排序字段或方向无效");
+    }
+
+    /** 三种列表共用状态规则，租户筛选只能在已上线范围内进一步缩小结果。 */
+    static void appendCatalogStatus(StringBuilder where, List<Object> args, boolean onlineOnly, String status) {
+        if (onlineOnly) where.append(" AND status='ONLINE'");
+        if (StringUtils.hasText(status) && (!onlineOnly || !"ONLINE".equals(status))) {
+            where.append(" AND status=?");
+            args.add(status);
+        }
     }
 
     /** 持久化采用契约枚举，兼容现有网页提交的字典类型编码。 */

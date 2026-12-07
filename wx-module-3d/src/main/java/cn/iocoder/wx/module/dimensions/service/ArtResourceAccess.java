@@ -42,6 +42,17 @@ public class ArtResourceAccess {
 
     boolean isPlatformTenant(long tenant) { return platformTenant > 0 && tenant == platformTenant; }
 
+    /** 租户登录即具备模板摘要查询权限，运营账号继续使用原管理权限。 */
+    public boolean canReadTenantTemplateCatalog() {
+        return !isPlatformTenant(actor().tenant());
+    }
+
+    /** 目录所有者由服务配置提供，缺少运营租户时拒绝查询，避免误读全局资源租户或调用方数据。 */
+    long templateCatalogOwner() {
+        if (platformTenant <= 0) throw new ServiceException(503, "运营模板目录暂不可用");
+        return platformTenant;
+    }
+
     /** 路由只声明要访问的端；权限由令牌一致的登录租户判定，公共资源租户 0 不参与登录。 */
     public void requireDim3dPlatform(String platform) {
         String authenticatedPlatform = isPlatformTenant(actor().tenant()) ? "operation" : "tenant";

@@ -2,6 +2,7 @@ package cn.iocoder.wx.module.dimensions.service;
 
 import cn.iocoder.wx.framework.common.pojo.PageResult;
 import cn.iocoder.wx.module.dimensions.controller.admin.Dim3dSceneController;
+import cn.iocoder.wx.module.dimensions.controller.admin.Dim3dSceneTemplateController;
 import cn.iocoder.wx.module.dimensions.controller.admin.ScenePublicationPreviewController;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -35,7 +36,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class Dim3dSceneControllerTest {
     /** 快照模板走场景目录编辑入口，目录编号仍按字符串传输。 */
     @Test void snapshotTemplateHasMetadataEditRoute() throws Exception {
-        var controller = new Dim3dSceneController();
+        var controller = new Dim3dSceneTemplateController();
         var scene = mock(Dim3dSceneService.class);
         ReflectionTestUtils.setField(controller, "service", scene);
         var mvc = MockMvcBuilders.standaloneSetup(controller).build();
@@ -47,10 +48,10 @@ class Dim3dSceneControllerTest {
         }
         verify(scene, times(2)).editTemplate(eq("9007199254740993"), argThat(body -> "新名称".equals(body.path("templateName").asText())));
         assertEquals("@ss.hasAnyRoles('super_admin','tenant_admin')",
-                Dim3dSceneController.class.getDeclaredMethod("editTemplate", String.class, com.fasterxml.jackson.databind.JsonNode.class)
+                Dim3dSceneTemplateController.class.getDeclaredMethod("editTemplate", String.class, com.fasterxml.jackson.databind.JsonNode.class)
                         .getAnnotation(PreAuthorize.class).value());
         when(scene.templateInfo("9007199254740993", false)).thenReturn(Map.of("templateName", "新名称"));
-        mvc.perform(get("/dim3d/scene/template/info/9007199254740993").param("includeRevision", "false"))
+        mvc.perform(get("/dim3d/operation/scene/template/info/9007199254740993").param("includeRevision", "false"))
                 .andExpect(jsonPath("$.data.templateName").value("新名称"))
                 .andExpect(jsonPath("$.data.currentRevision").doesNotHaveJsonPath());
     }

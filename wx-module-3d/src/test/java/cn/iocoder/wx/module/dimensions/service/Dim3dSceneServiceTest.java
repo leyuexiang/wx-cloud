@@ -60,6 +60,7 @@ class Dim3dSceneServiceTest {
         jdbc.execute("CREATE TABLE wx_3d_template(id BIGINT PRIMARY KEY,template_name VARCHAR(50) NOT NULL,template_desc VARCHAR(500),template_type VARCHAR(16) NOT NULL,category VARCHAR(32) NOT NULL,resource_belong VARCHAR(16) NOT NULL,cover_image_id BIGINT,template_file_id BIGINT NOT NULL,status VARCHAR(16) NOT NULL,tenant_id VARCHAR(20) NOT NULL,del_flag CHAR(1) NOT NULL,create_time TIMESTAMP,update_time TIMESTAMP)");
         var target = new Dim3dSceneService(); access = mock(ArtResourceAccess.class);
         when(access.actor()).thenReturn(new ArtResourceAccess.Actor(2, 2));
+        when(access.templateCatalogOwner()).thenReturn(2L);
         dictionaries = mock(DictDataApi.class);
         when(dictionaries.validateDictDataList(anyString(), eq(List.of("测试")))).thenReturn(CommonResult.success(true));
         ReflectionTestUtils.setField(target, "dictionaries", dictionaries);
@@ -737,6 +738,27 @@ class Dim3dSceneServiceTest {
         assertEquals("all", page.getList().get(0).get("saveScope"));
         assertEquals("local3d", page.getList().get(0).get("sceneType"));
         assertFalse(page.getList().get(1).containsKey("sceneType"));
+
+        // 租户查询得到运营端两种上线模板，独立快照列表不返回来源草稿或四包正文。
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(9, 3));
+        var tenantPage = service.templatePageCombined(null, null, null, null, "ONLINE", 1, 1, "id", "asc");
+        assertEquals(2L, tenantPage.getTotal());
+        assertEquals("旧文件模板", tenantPage.getList().get(0).get("templateName"));
+        var summary = service.templatePage(null, null, null, null, 1, 10).getList().get(0);
+        assertEquals(snapshot.get("templateSceneId"), summary.get("templateSceneId"));
+        assertFalse(summary.containsKey("sourceSceneId"));
+        assertFalse(summary.containsKey("currentRevision"));
+        assertEquals(404, assertThrows(ServiceException.class,
+                () -> service.templateInfo(snapshot.get("templateId").toString())).getCode());
+
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(2, 2));
+        service.changeTemplateStatus(snapshot.get("templateId").toString(), "OFFLINE");
+        assertEquals(1L, service.templatePage(null, null, null, "OFFLINE", 1, 10).getTotal());
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(10, 4));
+        assertEquals(0L, service.templatePage(null, null, null, null, 1, 10).getTotal());
+        assertEquals(0L, service.templatePageCombined(null, null, null, null, "OFFLINE", 1, 10, null, null).getTotal());
+
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(2, 2));
         service.removeTemplate(snapshot.get("templateId").toString());
         var afterRemoval = service.templatePageCombined(null, "dim3d_template_industry", null, null, null, 1, 10, null, null);
         assertEquals(1, afterRemoval.getTotal());
@@ -744,7 +766,7 @@ class Dim3dSceneServiceTest {
         when(access.actor()).thenReturn(new ArtResourceAccess.Actor(9, 3));
         var otherTenant = service.templatePageCombined(null, "dim3d_template_industry", null, null, null, 1, 10, null, null);
         assertEquals(1, otherTenant.getTotal());
-        assertEquals("其他租户模板", otherTenant.getList().get(0).get("templateName"));
+        assertEquals("旧文件模板", otherTenant.getList().get(0).get("templateName"));
     }
 
     @Test void sharedTemplateCanInstantiateAndRevocationBlocksNewRequest() {

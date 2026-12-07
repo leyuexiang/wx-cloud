@@ -18,7 +18,7 @@ import java.util.List;
 
 import static cn.iocoder.wx.module.dimensions.config.Dim3dPlatformConfiguration.PLATFORM_SEGMENT;
 
-/** 登录后的场景管理、编辑及发布管理使用双端路径，旧管理路径兼容已有消费者。 */
+/** 场景管理、编辑及发布保留双端和既有管理路径，快照模板使用独立控制器。 */
 @RestController
 @RequestMapping({"/dim3d/scene", "/dim3d" + PLATFORM_SEGMENT + "/scene"})
 public class Dim3dSceneController {
@@ -156,69 +156,5 @@ public class Dim3dSceneController {
     @PostMapping("/publication/{publicationId}/rollback") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
     public CommonResult<Map<String, Object>> rollbackPublication(@PathVariable String publicationId, @RequestParam String requestId) {
         return CommonResult.success(publicationService.rollback(publicationId, requestId));
-    }
-
-    /** 从同一次采集的四包快照创建独立模板场景；旧文件型模板接口保持不变。 */
-    @PostMapping("/saveAsTemplateFromSnapshot") @PreAuthorize("@ss.hasAnyRoles('super_admin')")
-    public CommonResult<Map<String, Object>> saveAsTemplateFromSnapshot(@RequestBody JsonNode body) {
-        return CommonResult.success(service.saveAsTemplateFromSnapshot(body));
-    }
-
-    /** 从快照模板创建新的独立场景；模板正文只读，实例场景拥有自己的编号和首版修订。 */
-    @PostMapping("/fromTemplate") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Map<String, Object>> createFromTemplate(@RequestBody JsonNode body) {
-        return CommonResult.success(service.createFromTemplate(body));
-    }
-
-    /** 快照模板的独立目录入口，旧文件型模板仍由资源目录控制器维护。 */
-    @GetMapping("/template/page") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<PageResult<Map<String, Object>>> templatePage(String templateName, String templateType, String category,
-                                                                        String status, Integer pageNum, Integer pageSize) {
-        return CommonResult.success(service.templatePage(templateName, templateType, category, status, pageNum, pageSize));
-    }
-
-    @GetMapping("/template/info/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Map<String, Object>> templateInfo(@PathVariable String id,
-                                                         @RequestParam(defaultValue = "true") boolean includeRevision) {
-        return CommonResult.success(includeRevision ? service.templateInfo(id) : service.templateInfo(id, false));
-    }
-
-    /** 编辑页按模板目录编号保存基础信息，复用现有模板管理角色和端别校验。 */
-    @PutMapping("/template/edit/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Void> editTemplate(@PathVariable String id, @RequestBody JsonNode body) {
-        service.editTemplate(id, body);
-        return CommonResult.success(null);
-    }
-
-    @PutMapping("/template/{status}/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Boolean> templateStatus(@PathVariable String status, @PathVariable String id, @RequestParam(required = false) String reason) {
-        service.changeTemplateStatus(id, status, reason); return CommonResult.success(true);
-    }
-
-    @PostMapping("/template/publish/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Boolean> publishTemplate(@PathVariable String id, @RequestParam int versionNo, @RequestParam(required = false) String reason) {
-        service.publishTemplate(id, versionNo, reason); return CommonResult.success(true);
-    }
-
-    @PostMapping("/template/rollback/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Boolean> rollbackTemplate(@PathVariable String id, @RequestParam int versionNo, @RequestParam(required = false) String reason) {
-        service.rollbackTemplate(id, versionNo, reason); return CommonResult.success(true);
-    }
-
-    @PostMapping("/template/share/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Boolean> shareTemplate(@PathVariable String id, @RequestParam int versionNo, @RequestParam long targetTenantId,
-                                               @RequestParam(required = false) String reason) {
-        service.shareTemplate(id, versionNo, targetTenantId, reason); return CommonResult.success(true);
-    }
-
-    @DeleteMapping("/template/share/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Boolean> revokeTemplateShare(@PathVariable String id, @RequestParam int versionNo, @RequestParam long targetTenantId,
-                                                     @RequestParam(required = false) String reason) {
-        service.revokeTemplateShare(id, versionNo, targetTenantId, reason); return CommonResult.success(true);
-    }
-
-    @DeleteMapping("/template/remove/{id}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")
-    public CommonResult<Boolean> removeTemplate(@PathVariable String id, @RequestParam(required = false) String reason) {
-        service.removeTemplate(id, reason); return CommonResult.success(true);
     }
 }
