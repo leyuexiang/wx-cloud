@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:wx:art-publish-plan:v1",
+  "title": "基础美术资源绑定与发布组；全局数量、排序、64位范围、授权、来源和并发由服务端校验",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "operationId",
+    "resourceScope",
+    "sourceNamespace",
+    "artifactHash",
+    "planHash",
+    "groups"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "wx.art-publish-plan.v1"
+    },
+    "operationId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+    },
+    "resourceScope": {
+      "enum": [
+        "GLOBAL_SYSTEM",
+        "TENANT_SHARED"
+      ]
+    },
+    "sourceNamespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9_./-]+$(?![\\s\\S])"
+    },
+    "artifactHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+    },
+    "planHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+    },
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "groupId",
+          "bindings"
+        ],
+        "properties": {
+          "groupId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+          },
+          "bindings": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4096,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "action",
+                    "sourceKey",
+                    "metadata"
+                  ],
+                  "properties": {
+                    "action": {
+                      "const": "CREATE"
+                    },
+                    "sourceKey": {
+                      "$ref": "#/$defs/path"
+                    },
+                    "metadata": {
+                      "$ref": "#/$defs/metadata"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "action",
+                    "sourceKey",
+                    "resourceId",
+                    "expectedRevision",
+                    "expectedMetadataHash",
+                    "metadata"
+                  ],
+                  "properties": {
+                    "action": {
+                      "const": "REPLACE"
+                    },
+                    "sourceKey": {
+                      "$ref": "#/$defs/path"
+                    },
+                    "resourceId": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$(?![\\s\\S])"
+                    },
+                    "expectedRevision": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$(?![\\s\\S])"
+                    },
+                    "expectedMetadataHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+                    },
+                    "metadata": {
+                      "$ref": "#/$defs/metadata"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "action",
+                    "sourceKey",
+                    "resourceId",
+                    "expectedRevision",
+                    "expectedMetadataHash"
+                  ],
+                  "properties": {
+                    "action": {
+                      "const": "KEEP"
+                    },
+                    "sourceKey": {
+                      "$ref": "#/$defs/path"
+                    },
+                    "resourceId": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$(?![\\s\\S])"
+                    },
+                    "expectedRevision": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,18}$(?![\\s\\S])"
+                    },
+                    "expectedMetadataHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9_./-]+$(?![\\s\\S])"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resourceName",
+        "category"
+      ],
+      "properties": {
+        "resourceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150,
+          "pattern": "\\S",
+          "not": {
+            "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"
+          }
+        },
+        "category": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$(?![\\s\\S])"
+        }
+      }
+    }
+  }
+}

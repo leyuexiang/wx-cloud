@@ -26,7 +26,8 @@ public class ArtResourceManifestVerifier {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Set<String> ROOT = Set.of("schemaVersion", "resourceId", "contentHash", "contentFormat", "platform", "appCompatibility", "entry", "files");
     private static final Set<String> ENTRY = Set.of("kind", "assetName", "packagePath", "nativeManifestPath", "catalogPath", "packManifestPath");
-    private static final Set<String> KINDS = Set.of("MODEL", "SPRITE", "LIGHTING", "COMPOSITION");
+    private static final Set<String> KINDS = Set.of("MODEL", "SPRITE", "LIGHTING", "COMPOSITION", "SCENE");
+    static final long MAX_SCENE_PACK_BYTES = 64L * 1024 * 1024;
 
     public record FileSpec(String path, long size, String sha256) {}
     public record Verified(String resourceId, String manifestSha256, String contentHash,
@@ -57,10 +58,14 @@ public class ArtResourceManifestVerifier {
         String contentHash = text(root, "contentHash", 64);
         if (!digest(contentHash)) fail();
         JsonNode entryNode = root.get("entry");
-        fields(entryNode, ENTRY, Set.of("lightingManifestPath"));
+        fields(entryNode, ENTRY, Set.of("lightingManifestPath", "sceneNodesPath"));
         String kind = text(entryNode, "kind", 20);
         if (!KINDS.contains(kind)) fail();
         text(entryNode, "assetName", 150);
+        boolean scene = "SCENE".equals(kind);
+        // 原生烘焙随场景加载，不能混入模型灯光覆盖；只有场景入口才有公开节点文件。
+        if (scene != entryNode.has("sceneNodesPath") || scene &&
+                (entryNode.has("lightingManifestPath") || !scenePath(entryNode.path("assetName").asText()))) fail();
         Map<String, String> entry = new TreeMap<>();
         entryNode.fields().forEachRemaining(value -> {
             String item = text(entryNode, value.getKey(), value.getKey().endsWith("Path") ? 512 : 150);
@@ -81,7 +86,7 @@ public class ArtResourceManifestVerifier {
             if (!sizeText.matches("[1-9][0-9]{0,9}")) fail();
             long size;
             try { size = Long.parseLong(sizeText); } catch (NumberFormatException ex) { fail(); return null; }
-            if (size > MAX_FILE_BYTES) fail();
+            if (size > (scene ? MAX_SCENE_PACK_BYTES : MAX_FILE_BYTES)) fail();
             total += size;
             if (total > MAX_CLOSURE_BYTES) fail();
             String hash = text(node, "sha256", 64);
@@ -90,10 +95,23 @@ public class ArtResourceManifestVerifier {
         for (var item : entry.entrySet()) {
             if (item.getKey().endsWith("Path") && !files.containsKey(item.getValue())) fail();
         }
+        if (scene) {
+            Set<String> paths = new HashSet<>();
+            for (String key : List.of("nativeManifestPath", "catalogPath", "packManifestPath", "sceneNodesPath", "packagePath")) {
+                String path = entry.get(key);
+                if (!paths.add(path) || !key.equals("packagePath") && files.get(path).size() > MAX_MANIFEST_BYTES) fail();
+            }
+        }
         if (!canonicalHash(root).equals(contentHash))
             throw ServiceException.of(ArtResourceErrorCode.CHECKSUM_MISMATCH);
         return new Verified(resourceId, manifestHash, contentHash, compatibility, kind,
                 Map.copyOf(entry), List.copyOf(files.values()), total);
+    }
+
+    static boolean scenePath(String path) {
+        return path.startsWith("Assets/") && path.endsWith(".unity") && path.indexOf('\\') < 0 &&
+                path.codePoints().noneMatch(Character::isISOControl) &&
+                Arrays.stream(path.split("/", -1)).noneMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."));
     }
 
     /** 严格UTF-8、重复字段和多根JSON都拒绝，不采用解析器默默覆盖字段的行为。 */

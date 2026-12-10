@@ -17,7 +17,7 @@ public class ScenePublicationDependencyService {
     @Resource private JdbcTemplate jdbc;
     @Resource private ArtResourceManifestVerifier parser;
     @Resource private ScenePublicationImageService images;
-    private static final Set<String> FORMATS = Set.of("unity.assetbundle.v1", "model.gltf.v1", "model.glb.v1");
+    private static final Set<String> FORMATS = Set.of("unity.assetbundle.v1", ArtResourceBindingManifest.FORMAT, "model.gltf.v1", "model.glb.v1");
 
     public record Pin(String key, long resource, long revision, String hash, String manifestHash,
                       String operation, String scope, String owner, String snapshot) {}

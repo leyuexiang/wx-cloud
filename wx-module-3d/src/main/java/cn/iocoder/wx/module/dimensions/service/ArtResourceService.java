@@ -28,8 +28,10 @@ public class ArtResourceService {
     @Resource private ModelResourceManifestVerifier modelVerifier;
     @Resource private ObjectMapper json;
     @Resource private PlatformTransactionManager transactions;
+    @Resource private ArtSharedArtifactStore shared;
+    private final ArtResourceBindingManifest bindings = new ArtResourceBindingManifest();
     private static final String VISIBLE = " ((resource_scope='GLOBAL_SYSTEM' AND tenant_id='0') OR (resource_scope='TENANT_SHARED' AND tenant_id=?)) ";
-    private static final String SUMMARY = "id,resource_name,resource_type,resource_scope,current_revision,content_hash";
+    private static final String SUMMARY = "id,resource_name,resource_type,resource_scope,current_revision,content_hash,content_format";
 
     public Map<String,Object> page(int number, int size) {
         var actor=access.actor();
@@ -38,17 +40,42 @@ public class ArtResourceService {
         String owner=Long.toString(actor.tenant());
         Long total=jdbc.queryForObject("SELECT COUNT(*)"+predicate,Long.class,owner);
         var rows=jdbc.queryForList("SELECT "+SUMMARY+predicate+" ORDER BY id DESC LIMIT ? OFFSET ?",owner,size,(number-1)*size);
+        applyDirectoryNames(rows);
         return Map.of("list",rows.stream().map(this::summary).toList(),"total",total==null?0:total);
     }
     public Map<String,Object> current(String id) {
+        return current(id, null);
+    }
+    /** 新格式须由客户端显式协商；不能给仍在运行的旧 Player 静默投递多入口描述。 */
+    public Map<String,Object> current(String id, String acceptedFormats) {
         var actor=access.actor();
         var row=visible(id,actor,false);
         if(!"READY".equals(row.get("content_state"))) throw ServiceException.of(NOT_VISIBLE);
+        if (ArtResourceBindingManifest.FORMAT.equals(row.get("content_format")) &&
+                (acceptedFormats == null || acceptedFormats.length() > 256 ||
+                 !Arrays.asList(acceptedFormats.split(",", -1)).contains(ArtResourceBindingManifest.FORMAT)))
+            throw ServiceException.of(INCOMPATIBLE_PLAYER);
+        applyDirectoryNames(List.of(row));
         var out=summary(row); out.remove("resourceType");
         for(String key:List.of("manifest_sha256","content_format","platform","app_compatibility"))
             out.put(camel(key),row.get(key));
         out.putAll(signer.sign((String)row.get("storage_prefix"),(String)row.get("manifest_path")));
         return out;
+    }
+    /** 新资源的展示名称由规范目录维护，内容修订与主表历史制作名保持独立；分页一次批量查询。 */
+    private void applyDirectoryNames(List<Map<String,Object>> rows) {
+        var ids = rows.stream().filter(row -> ArtResourceBindingManifest.FORMAT.equals(row.get("content_format")))
+                .map(row -> row.get("id")).toList();
+        if (ids.isEmpty()) return;
+        Map<String,String> names = new HashMap<>();
+        for (var row : jdbc.queryForList("SELECT s.resource_id,m.model_name FROM wx_3d_art_source s JOIN wx_3d_resource r ON r.id=s.resource_id " +
+                "JOIN wx_3d_model m ON m.id=s.directory_id AND m.resource_id=s.resource_id AND m.tenant_id=r.tenant_id AND m.del_flag='0' WHERE s.resource_id IN (" +
+                String.join(",", Collections.nCopies(ids.size(), "?")) + ")", ids.toArray())) names.put(row.get("resource_id").toString(), row.get("model_name").toString());
+        for (var row : rows) if (ArtResourceBindingManifest.FORMAT.equals(row.get("content_format"))) {
+            String name = names.get(row.get("id").toString());
+            if (name == null) throw ServiceException.of(NOT_VISIBLE);
+            row.put("resource_name", name);
+        }
     }
 
     /**
@@ -67,6 +94,11 @@ public class ArtResourceService {
         var files=verifiedSnapshotFiles(snapshot,id,contentHash,prefix,manifest);
         if(!path.equals(manifest) && files.stream().noneMatch(file->file.path().equals(path)))
             throw ServiceException.of(NOT_VISIBLE);
+        if (ArtResourceBindingManifest.FORMAT.equals(snapshot.path("content_format").asText()) && !path.equals(manifest)) {
+            var member = files.stream().filter(file -> file.path().equals(path)).findFirst().orElseThrow();
+            String domain = shared.revisionDomain(id, revision, row.get("resource_scope").toString(), row.get("tenant_id").toString(), snapshot);
+            return shared.sign(domain, member);
+        }
         var signed=signer.sign(prefix,path);
         return Map.of("fileUrl",signed.get("manifestUrl"),"downloadExpiresAt",signed.get("downloadExpiresAt"));
     }
@@ -141,6 +173,12 @@ public class ArtResourceService {
         String format=snapshot.path("content_format").asText("unity.assetbundle.v1");
         String digest=snapshot.path("manifest_sha256").asText();
         switch(format) {
+            case ArtResourceBindingManifest.FORMAT -> {
+                var checked=bindings.verify(store.readManifest(prefix,manifest),id,digest,manifest);
+                if(!contentHash.equals(checked.contentHash()) || !checked.platform().equals(snapshot.path("platform").asText()) ||
+                        !checked.compatibility().equals(snapshot.path("app_compatibility").asText())) throw ServiceException.of(CHECKSUM_MISMATCH);
+                return checked.files();
+            }
             case "unity.assetbundle.v1" -> {
                 var checked=verifier.verify(store.readManifest(prefix,manifest),id,digest,manifest);
                 // 历史快照缺省字段保持兼容；有明确平台/兼容标识时必须与真实清单一致。
@@ -184,7 +222,10 @@ public class ArtResourceService {
             access.maintain(actor,scope,scope.equals("GLOBAL_SYSTEM")?"0":Long.toString(actor.tenant()));
             var meta=body.get("metadata");fields(meta,Set.of("resourceName","resourceType","assetName"));
             text(meta,"resourceName",150);text(meta,"assetName",150);
-            if(!Set.of("MODEL","SPRITE","LIGHTING","COMPOSITION").contains(text(meta,"resourceType",20))) bad();
+            String resourceType = text(meta,"resourceType",20);
+            // Web 导入仍只接受普通模型。烘焙场景由原生资源上传事务创建。
+            if(!Set.of("MODEL","SPRITE","LIGHTING","COMPOSITION","SCENE").contains(resourceType) ||
+                "SCENE".equals(resourceType) && (modelImport || !ArtResourceManifestVerifier.scenePath(text(meta,"assetName",150)))) bad();
         } else { id(text(body,"resourceId",19)); revision(text(body,"expectedRevision",19)); }
         if(type.equals("RESTORE")) {
             String snapshot=text(body,"snapshotOperationId",36);
@@ -204,6 +245,8 @@ public class ArtResourceService {
                     resource,m.get("resourceName").asText(),m.get("resourceType").asText(),m.get("assetName").asText(),"",scope,owner,actor.user());
             } else {
                 var row=visible(body.get("resourceId").asText(),actor,type.equals("RESTORE"));
+                if (type.equals("REPLACE") && ArtResourceBindingManifest.FORMAT.equals(row.get("content_format")))
+                    throw ServiceException.of(MANAGED_STORAGE_WRITE_FORBIDDEN);
                 if(!modelImport && type.equals("REPLACE") && "WEB_UPLOAD".equals(row.get("upload_source")))
                     throw ServiceException.of(INVALID_OPERATION_STATE);
                 scope=(String)row.get("resource_scope"); owner=(String)row.get("tenant_id");

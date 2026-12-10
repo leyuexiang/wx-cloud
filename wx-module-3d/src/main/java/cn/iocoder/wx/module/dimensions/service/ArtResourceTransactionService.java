@@ -22,6 +22,7 @@ public class ArtResourceTransactionService {
     @Resource private ArtResourceService resources;
     @Resource private ArtResourceUploadSigner signer;
     @Resource private ArtResourceObjectStore store;
+    @Resource private ArtSharedArtifactStore shared;
     @Resource private ArtResourceManifestVerifier verifier;
     @Resource private ArtResourceClosureVerifier closure;
     @Resource private ObjectMapper json;
@@ -122,6 +123,18 @@ public class ArtResourceTransactionService {
         var row=rows.get(0);JsonNode snapshot=parse(row.get("operation_type").equals("DELETE")?row.get("before_snapshot"):row.get("after_snapshot"));
         JsonNode resource=snapshot.get("resource");if(resource==null||!"READY".equals(resource.path("content_state").asText()))throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
         String prefix=text(resource,"storage_prefix"),path=text(resource,"manifest_path");
+        if (ArtResourceBindingManifest.FORMAT.equals(resource.path("content_format").asText())) {
+            String id = op.get("resource_id").toString();
+            var checked = new ArtResourceBindingManifest().verify(store.readManifest(prefix, path), id, text(resource, "manifest_sha256"), path);
+            String domain = shared.revisionDomain(id, resource.path("current_revision").asText(), op.get("resource_scope").toString(), op.get("tenant_id").toString(), resource);
+            for (var file : checked.files()) shared.verify(domain, file);
+            var bindings = jdbc.queryForList("SELECT * FROM wx_3d_art_binding WHERE resource_id=? AND revision=? AND domain_id=?", id, resource.path("current_revision").asText(), domain);
+            if (bindings.size() != 1) throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
+            Map<String,Object> result = new HashMap<>();
+            for (String key : POINTER) result.put(key, resource.path(key).asText());
+            result.put("del_flag", "0"); result.put("directories", snapshot.path("directories"));
+            result.put("binding", bindings.get(0)); result.put("kind", checked.kind()); return result;
+        }
         byte[] bytes=store.readManifest(prefix,path);var checked=verifier.verify(bytes,op.get("resource_id").toString(),text(resource,"manifest_sha256"),path);
         for(var file:checked.files())store.verifyObject(ArtResourceObjectStore.objectKey(prefix,file.path()),file);
         closure.verify(prefix,checked);
@@ -154,6 +167,10 @@ public class ArtResourceTransactionService {
                 jdbc.update("UPDATE "+table+" SET del_flag=?,status=? WHERE id=? AND resource_id=? AND tenant_id=?",row.path("del_flag").asText(),row.path("status").asText(),row.path("id").asText(),resource.get("id"),resource.get("tenant_id"));
         }
         writeReceipt(resource.get("id"),operation,revision+1,before);
+        if (pointer.get("binding") instanceof Map<?,?> binding) {
+            @SuppressWarnings("unchecked") Map<String,Object> previousBinding = (Map<String,Object>) binding;
+            shared.restoreBinding(resource.get("id").toString(), revision + 1, previousBinding);
+        }
         return true;
     }
     /** 由模型执行器在持有资源、操作及导入任务锁的事务中调用。 */
@@ -271,6 +288,7 @@ public class ArtResourceTransactionService {
     /** 同内容修订保留原对象键与快照。修订递增使尚未提交的旧归属操作失效。 */
     void moveModelScope(Map<String, Object> resource, String scope, String owner, ArtResourceAccess.Actor actor,
                         Runnable writeDirectory) {
+        if (ArtResourceBindingManifest.FORMAT.equals(resource.get("content_format"))) throw ServiceException.of(SCOPE_CHANGE_FORBIDDEN);
         long revision = ((Number) resource.get("current_revision")).longValue();
         if (revision < 1 || revision == Long.MAX_VALUE) throw ServiceException.of(REVISION_CONFLICT);
         Object id = resource.get("id");

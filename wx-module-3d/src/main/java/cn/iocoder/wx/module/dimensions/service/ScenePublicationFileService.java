@@ -20,6 +20,7 @@ public class ScenePublicationFileService {
     @Resource private ArtResourceManifestVerifier parser;
     @Resource private ArtResourceObjectStore store;
     @Resource private ArtResourceDownloadSigner signer;
+    @Resource private ArtSharedArtifactStore shared;
     // 冻结绑定使用发布时获准的范围。目录调整归属后，已发布场景仍可访问原快照。
     private static final String SELECT = "SELECT b.*,r.id AS visible_id,o.id AS committed_id,o.after_snapshot AS committed_snapshot "
             + "FROM wx_3d_scene_publication_resource b LEFT JOIN wx_3d_resource r ON r.id=b.resource_id "
@@ -82,14 +83,20 @@ public class ScenePublicationFileService {
         JsonNode snapshot = binding(row, grant.tenant());
         String prefix = snapshot.path("storage_prefix").asText(), manifest = snapshot.path("manifest_path").asText();
         var files = resources.verifiedSnapshotFiles(snapshot, row.get("resource_id").toString(), row.get("content_hash").toString(), prefix, manifest);
+        ArtSharedArtifactStore.Location sharedLocation = null;
         if (!path.equals(manifest)) {
             var member = files.stream().filter(file -> file.path().equals(path)).findFirst()
                     .orElseThrow(() -> new ServiceException(404, "文件不属于发布资源清单"));
-            store.verifyAvailable(prefix, member);
+            if (ArtResourceBindingManifest.FORMAT.equals(snapshot.path("content_format").asText())) {
+                String domain = shared.revisionDomain(row.get("resource_id").toString(), row.get("resource_revision").toString(),
+                        row.get("resource_scope").toString(), row.get("resource_tenant_id").toString(), snapshot);
+                sharedLocation = shared.location(domain, member);
+            } else store.verifyAvailable(prefix, member);
         }
         var current = tickets.authorizeResources(token);
         if (!current.equals(grant)) throw new ServiceException(401, "访问票据已失效");
-        var signed = signer.signUntil(prefix, path, current.expiresAt());
+        var signed = sharedLocation == null ? signer.signUntil(prefix, path, current.expiresAt()) :
+                signer.signUntil(sharedLocation.prefix(), sharedLocation.path(), current.expiresAt());
         return Map.of("fileUrl", signed.get("manifestUrl"), "downloadExpiresAt", signed.get("downloadExpiresAt"));
     }
 

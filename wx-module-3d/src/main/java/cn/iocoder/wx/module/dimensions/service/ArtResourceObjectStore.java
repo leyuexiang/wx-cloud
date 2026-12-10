@@ -17,6 +17,7 @@ import static cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.*;
  */
 @Component
 public class ArtResourceObjectStore {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ArtResourceObjectStore.class);
     @Resource(name = "3dMinioClient") private MinioClient minio;
     @Resource private MinioConfigInfo config;
     private static final int BUFFER_BYTES = 64 * 1024;
@@ -29,6 +30,17 @@ public class ArtResourceObjectStore {
             return bytes;
         } catch (ServiceException ex) { throw ex; }
         catch (Exception ex) { throw ServiceException.of(OBJECT_MISSING); }
+    }
+
+    /** 服务端生成的少量主清单独立冻结；前缀必须是一次性尝试，不能写客户端暂存目录。 */
+    public void writeFrozenManifest(String prefix, String path, byte[] bytes) {
+        if (prefix == null || prefix.startsWith("resources/staging/") || bytes == null || bytes.length == 0 ||
+                bytes.length > ArtResourceManifestVerifier.MAX_MANIFEST_BYTES) throw ServiceException.of(INVALID_CLOSURE);
+        String key = objectKey(prefix, path);
+        if (exists(key)) throw ServiceException.of(IDEMPOTENCY_CONFLICT);
+        try (InputStream input = new ByteArrayInputStream(bytes)) { write(key, input, bytes.length); }
+        catch (Exception error) { storageFailure("写入冻结清单", error); throw ServiceException.of(STORAGE_UNAVAILABLE); }
+        verifyObject(key, new ArtResourceManifestVerifier.FileSpec(path, bytes.length, ArtResourceManifestVerifier.sha256(bytes)));
     }
 
     /**
@@ -57,7 +69,7 @@ public class ArtResourceObjectStore {
             if (exists(destination)) throw ServiceException.of(IDEMPOTENCY_CONFLICT);
             try (InputStream input = open(source)) {
                 write(destination, input, file.size());
-            } catch (Exception ex) { throw ServiceException.of(STORAGE_UNAVAILABLE); }
+            } catch (Exception ex) { storageFailure("冻结物理文件", ex); throw ServiceException.of(STORAGE_UNAVAILABLE); }
             // 暂存可能在两次读取间被改写，校验冻结字节可阻止混入未经验证内容。
             verifyObject(destination, file);
         }
@@ -101,7 +113,7 @@ public class ArtResourceObjectStore {
             if (Set.of("NoSuchKey", "NoSuchObject", "NoSuchBucket").contains(ex.errorResponse().code()))
                 throw ServiceException.of(OBJECT_MISSING);
             throw ServiceException.of(STORAGE_UNAVAILABLE);
-        } catch (Exception ex) { throw ServiceException.of(STORAGE_UNAVAILABLE); }
+        } catch (Exception ex) { storageFailure("校验文件字节", ex); throw ServiceException.of(STORAGE_UNAVAILABLE); }
     }
     /** 签发阶段只检查成员存在性和长度，不重复流式下载已冻结的大文件。 */
     public void verifyAvailable(String prefix, ArtResourceManifestVerifier.FileSpec file) {
@@ -121,8 +133,13 @@ public class ArtResourceObjectStore {
             return true;
         } catch (io.minio.errors.ErrorResponseException ex) {
             if (Set.of("NoSuchKey", "NoSuchObject").contains(ex.errorResponse().code())) return false;
-            throw ServiceException.of(STORAGE_UNAVAILABLE);
-        } catch (Exception ex) { throw ServiceException.of(STORAGE_UNAVAILABLE); }
+            storageFailure("读取对象状态", ex); throw ServiceException.of(STORAGE_UNAVAILABLE);
+        } catch (Exception ex) { storageFailure("读取对象状态", ex); throw ServiceException.of(STORAGE_UNAVAILABLE); }
+    }
+    /** 只记录异常类别及存储错误码，不输出对象地址、签名查询、认证头或密钥。 */
+    private static void storageFailure(String phase, Exception error) {
+        String code = error instanceof io.minio.errors.ErrorResponseException storage && storage.errorResponse() != null ? storage.errorResponse().code() : "none";
+        LOG.warn("基础资源存储失败：阶段={}，类型={}，代码={}", phase, error.getClass().getSimpleName(), code);
     }
     /** 可替换的存储边界，测试可模拟远程对象在两次读取之间变化。 */
     protected InputStream open(String key) throws Exception {

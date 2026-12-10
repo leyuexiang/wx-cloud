@@ -30,6 +30,18 @@ class ArtResourceServiceTest {
     }
     @Test void visibleListIncludesGlobalAndOwnOnly(){var page=service.page(1,20);assertEquals(2L,page.get("total"));assertEquals(2,((List<?>)page.get("list")).size());}
     @Test void ownAndGlobalCurrentReadable(){assertEquals("11",service.current("11").get("resourceId"));assertEquals("21",service.current("21").get("resourceId"));}
+    @Test void artifactEntriesRequireExplicitClientFormat() {
+        db.update("UPDATE wx_3d_resource SET content_format=? WHERE id=21", ArtResourceBindingManifest.FORMAT);
+        db.execute("CREATE TABLE wx_3d_art_source(resource_id BIGINT,directory_id BIGINT)");
+        db.execute("CREATE TABLE wx_3d_model(id BIGINT,resource_id BIGINT,model_name VARCHAR(150),tenant_id VARCHAR(20),del_flag CHAR)");
+        db.update("INSERT INTO wx_3d_art_source VALUES(21,121)");
+        db.update("INSERT INTO wx_3d_model VALUES(121,21,'目录显示名','2','0')");
+        assertThrows(ServiceException.class, () -> service.current("21"));
+        assertThrows(ServiceException.class, () -> service.current("21", "unity.assetbundle.v1"));
+        assertEquals(ArtResourceBindingManifest.FORMAT, service.current("21", "unity.assetbundle.v1,unity.assetbundle-set.v1").get("contentFormat"));
+        assertEquals("目录显示名", service.current("21", "unity.assetbundle-set.v1").get("resourceName"));
+        verify(signer, times(2)).sign(anyString(), anyString());
+    }
     @Test void otherTenantAndLegacyAndDeletedHidden(){for(String id:List.of("31","41","51"))assertThrows(ServiceException.class,()->service.current(id));}
     @Test void numericOverflowAndPagingRejected(){assertThrows(ServiceException.class,()->service.current("9223372036854775808"));assertThrows(ServiceException.class,()->service.page(0,20));assertThrows(ServiceException.class,()->service.page(1,101));}
     @Test void createReplayDoesNotAllocateSecondResource()throws Exception{var body=json.readTree(create());var first=service.create(body);assertEquals(first.get("resourceId"),service.create(body).get("resourceId"));assertEquals(6,db.queryForObject("SELECT COUNT(*) FROM wx_3d_resource",Integer.class));}

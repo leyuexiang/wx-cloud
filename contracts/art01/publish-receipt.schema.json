@@ -1,0 +1,297 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:wx:art-publish-receipt:v1",
+  "title": "基础资源发布准备和查询回执；实际权限、事务、状态转换及回执一致性由BAR-03验证",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "operationId",
+    "resourceScope",
+    "sourceNamespace",
+    "artifactHash",
+    "planHash",
+    "schemaVersion",
+    "status",
+    "expiresAt",
+    "groups"
+  ],
+  "properties": {
+    "operationId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+    },
+    "resourceScope": {
+      "enum": [
+        "GLOBAL_SYSTEM",
+        "TENANT_SHARED"
+      ]
+    },
+    "sourceNamespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9_./-]+$(?![\\s\\S])"
+    },
+    "artifactHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+    },
+    "planHash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+    },
+    "schemaVersion": {
+      "const": "wx.art-publish-receipt.v1"
+    },
+    "status": {
+      "enum": [
+        "PREPARED",
+        "RUNNING",
+        "COMMITTED",
+        "PARTIAL",
+        "FAILED",
+        "CANCELLED",
+        "EXPIRED"
+      ]
+    },
+    "expiresAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$(?![\\s\\S])"
+    },
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "groupId",
+          "status",
+          "errorCode",
+          "bindings"
+        ],
+        "properties": {
+          "groupId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$(?![\\s\\S])"
+          },
+          "status": {
+            "enum": [
+              "PREPARED",
+              "VERIFYING",
+              "COMMITTED",
+              "CONFLICT",
+              "FAILED",
+              "CANCELLED",
+              "EXPIRED"
+            ]
+          },
+          "errorCode": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "enum": [
+                  "2030001001",
+                  "2030001002",
+                  "2030001003",
+                  "2030001004",
+                  "2030001005",
+                  "2030001006",
+                  "2030001007",
+                  "2030001008",
+                  "2030001009",
+                  "2030001010",
+                  "2030001011",
+                  "2030001012",
+                  "2030001013",
+                  "2030001014",
+                  "2030001015",
+                  "2030001016",
+                  "2030001017",
+                  "2030001018",
+                  "2030001019",
+                  "2030001020",
+                  "2030001021"
+                ]
+              }
+            ]
+          },
+          "bindings": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4096,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "sourceKey",
+                "action",
+                "resourceId",
+                "revision",
+                "metadataHash",
+                "contentArtifactHash"
+              ],
+              "properties": {
+                "sourceKey": {
+                  "$ref": "#/$defs/path"
+                },
+                "action": {
+                  "enum": [
+                    "CREATE",
+                    "REPLACE",
+                    "KEEP"
+                  ]
+                },
+                "resourceId": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,18}$(?![\\s\\S])"
+                },
+                "revision": {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,18})$(?![\\s\\S])"
+                },
+                "metadataHash": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "contentArtifactHash": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "revision": {
+                        "const": "0"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "action": {
+                        "const": "CREATE"
+                      },
+                      "metadataHash": {
+                        "type": "null"
+                      },
+                      "contentArtifactHash": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "metadataHash": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+                      },
+                      "contentArtifactHash": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "COMMITTED"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "errorCode": {
+                  "type": "null"
+                },
+                "bindings": {
+                  "items": {
+                    "properties": {
+                      "revision": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]{0,18}$(?![\\s\\S])"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "CONFLICT"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "errorCode": {
+                  "const": "2030001003"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*//)(?!.*/$)(?!.*(?:^|/)\\.\\.?(?:/|$))[A-Za-z0-9_./-]+$(?![\\s\\S])"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "COMMITTED"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "groups": {
+            "items": {
+              "properties": {
+                "status": {
+                  "const": "COMMITTED"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -60,6 +60,8 @@ public class Dim3dModelWriteService {
                     }
                     throw conflict("模型文件已关联其他目录");
                 }
+                if (ArtResourceBindingManifest.FORMAT.equals(currentFile.get("content_format")))
+                    throw cn.iocoder.wx.framework.common.exception.ServiceException.of(cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.MANAGED_STORAGE_WRITE_FORBIDDEN);
             }
             bindFile(currentFile, body, actor, false, null, Map.of());
             long id = IdWorker.getId();
@@ -79,6 +81,9 @@ public class Dim3dModelWriteService {
         var actor = actorWithPermission("dim3d:model:edit");
         validate(body);
         var previous = directory(id, actor, false, false);
+        if (previous.get("resource_id") != null && !previous.get("resource_id").toString().equals(Objects.toString(body.getModelFileId(), "")) &&
+                !jdbc.queryForList("SELECT id FROM wx_3d_resource WHERE id=? AND content_format=?", previous.get("resource_id"), ArtResourceBindingManifest.FORMAT).isEmpty())
+            throw cn.iocoder.wx.framework.common.exception.ServiceException.of(cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.MANAGED_STORAGE_WRITE_FORBIDDEN);
         requireScope(actor, previous.get("resource_belong").toString());
         requireScope(actor, body.getResourceBelong());
         var file = file(body.getModelFileId());

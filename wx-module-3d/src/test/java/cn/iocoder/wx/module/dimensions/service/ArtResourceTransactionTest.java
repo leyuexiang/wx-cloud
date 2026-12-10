@@ -7,7 +7,14 @@ import org.junit.jupiter.api.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.*;
 import org.springframework.test.util.ReflectionTestUtils;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -43,6 +50,108 @@ class ArtResourceTransactionTest {
     }
     String op(){return operation.get("operationId").toString();}
     String id(){return operation.get("resourceId").toString();}
+
+    /** 实体包通过真实服务和 H2 状态事务。对象存储边界采用隔离文件目录，验证每个实际包的字节。 */
+    @Test void avp8SceneFirstPublishWithRealBundles() throws Exception {
+        String sourcePath=System.getProperty("art.avp8.source"), frozenPath=System.getProperty("art.avp8.frozen");
+        String snapshotTool=System.getProperty("art.avp8.snapshotTool");
+        Assumptions.assumeTrue(sourcePath!=null && frozenPath!=null && snapshotTool!=null,
+                "需提供 Unity 构建目录、快照生成工具和冻结输出目录");
+        Path source=Path.of(sourcePath), frozen=Path.of(frozenPath);
+        Files.createDirectory(frozen);
+        var release=json.readTree(Files.readAllBytes(source.resolve("ArtReleaseManifest.json")));
+        var catalogue=json.readTree(Files.readAllBytes(source.resolve(release.get("catalogFile").asText())));
+        var owner=catalogue.get("resources").get(0);
+        String scenePath=owner.get("assetName").asText();
+        ObjectNode create=json.createObjectNode().put("operationId",UUID.randomUUID().toString())
+                .put("operationType","CREATE").put("resourceScope","TENANT_SHARED");
+        create.putObject("metadata").put("resourceName","AVP8 平衡档").put("resourceType","SCENE").put("assetName",scenePath);
+        var sceneOperation=resources.create(create);
+        String id=sceneOperation.get("resourceId").toString(), op=sceneOperation.get("operationId").toString();
+
+        // 服务端先分配 ID，Unity 工作台快照实现据此生成待提交的原始文件。
+        Path snapshot=frozen.resolveSibling(frozen.getFileName()+"-upload");
+        Path snapshotLog=frozen.resolveSibling(frozen.getFileName()+"-upload.log");
+        Process prepare=new ProcessBuilder("dotnet",snapshotTool,"--prepare-scene",source.toString(),snapshot.toString(),
+                id,owner.get("key").asText()).redirectErrorStream(true).redirectOutput(snapshotLog.toFile()).start();
+        try {
+            assertTrue(prepare.waitFor(90,TimeUnit.SECONDS),"Unity 上传快照生成超时");
+            assertEquals(0,prepare.exitValue(),()->"Unity 上传快照生成失败，查看 "+snapshotLog);
+        } finally {
+            if(prepare.isAlive()) prepare.destroyForcibly();
+        }
+        byte[] bytes=Files.readAllBytes(snapshot.resolve("manifest.json"));
+        JsonNode manifest=json.readTree(bytes);
+        JsonNode files=manifest.get("files");
+        assertEquals(46,files.size());
+        String hash=manifest.get("contentHash").asText();
+        ArrayNode plans=json.createArrayNode();
+        files.forEach(file->plans.addObject().put("path",file.get("path").asText())
+                .put("size",file.get("size").asLong()).put("sha256",file.get("sha256").asText()));
+        String manifestHash=ArtResourceManifestVerifier.sha256(bytes);
+        plans.addObject().put("path","manifest.json").put("size",bytes.length).put("sha256",manifestHash);
+        var targets=tx.uploadTargets(op,json.createObjectNode().set("files",plans));
+        assertEquals(47,((List<?>)targets.get("targets")).size());
+        ObjectNode payload=json.createObjectNode().put("manifestPath","manifest.json").put("manifestSha256",manifestHash)
+                .put("contentHash",hash).put("contentFormat","unity.assetbundle.v1").put("platform","WebGL")
+                .put("appCompatibility",manifest.get("appCompatibility").asText());
+
+        var actualClosure=new ArtResourceClosureVerifier();
+        ReflectionTestUtils.setField(actualClosure,"store",store);
+        ReflectionTestUtils.setField(actualClosure,"manifest",verifier);
+        ReflectionTestUtils.setField(tx,"closure",actualClosure);
+        ReflectionTestUtils.setField(resources,"store",store);
+        ReflectionTestUtils.setField(resources,"verifier",verifier);
+        var downloader=mock(ArtResourceDownloadSigner.class);
+        when(downloader.sign(anyString(),anyString())).thenAnswer(call->Map.of(
+                "manifestUrl","https://localhost/avp8/"+call.getArgument(1,String.class),
+                "downloadExpiresAt",Instant.now().plusSeconds(1800).toString()));
+        ReflectionTestUtils.setField(resources,"signer",downloader);
+        when(store.readManifest(anyString(),anyString())).thenAnswer(call -> {
+            String prefix=call.getArgument(0), path=call.getArgument(1);
+            return prefix.startsWith("resources/staging/") && path.equals("manifest.json") ? bytes : Files.readAllBytes(frozen.resolve(path));
+        });
+        doAnswer(call -> {
+            List<ArtResourceManifestVerifier.FileSpec> declarations=call.getArgument(2);
+            for(var declaration:declarations){
+                Path target=frozen.resolve(declaration.path());
+                Files.createDirectories(target.getParent());
+                Files.copy(snapshot.resolve(declaration.path()),target);
+                assertEquals(declaration.size(),Files.size(target));
+                assertEquals(declaration.sha256(),digest(target));
+            }
+            return null;
+        }).when(store).freeze(anyString(),anyString(),anyList());
+        doAnswer(call -> {
+            try(var input=Files.newInputStream(frozen.resolve(call.getArgument(1,String.class)))){
+                assertArrayEquals(new byte[]{85,110,105,116,121,70,83,0},input.readNBytes(8));
+            }
+            return null;
+        }).when(store).verifyUnityHeader(anyString(),anyString());
+
+        var receipt=tx.commit(op,payload);
+        assertEquals("COMMITTED",receipt.get("status"));
+        assertEquals("1",receipt.get("committedRevision"));
+        assertEquals("COMMITTED",tx.commit(op,payload).get("status"));
+        verify(store,times(1)).freeze(anyString(),anyString(),anyList());
+        var descriptor=resources.current(id);
+        assertEquals(hash,descriptor.get("contentHash"));
+        assertEquals(manifestHash,descriptor.get("manifestSha256"));
+        assertEquals("https://localhost/avp8/scene-nodes.json",resources.file(id,"1",hash,"scene-nodes.json").get("fileUrl"));
+        assertThrows(ServiceException.class,()->resources.file(id,"1",hash,"other.bundle"));
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(20,3));
+        assertThrows(ServiceException.class,()->resources.current(id));
+        Files.write(frozen.resolve("descriptor.json"),json.writeValueAsBytes(descriptor));
+        Files.write(frozen.resolve("receipt.json"),json.writeValueAsBytes(receipt));
+    }
+
+    private static String digest(Path file) throws Exception {
+        var sha=MessageDigest.getInstance("SHA-256");
+        try(var input=Files.newInputStream(file); var sink=new DigestOutputStream(OutputStream.nullOutputStream(),sha)) {
+            input.transferTo(sink);
+        }
+        return HexFormat.of().formatHex(sha.digest());
+    }
     @Test void firstCommitUpdatesPointerSnapshotAndReceiptTogether(){var result=tx.commit(op(),commit);assertEquals("COMMITTED",result.get("status"));assertEquals("1",result.get("committedRevision"));assertEquals("READY",db.queryForObject("SELECT content_state FROM wx_3d_resource WHERE id=?",String.class,id()));assertNotNull(db.queryForObject("SELECT after_snapshot FROM wx_3d_resource_operation WHERE id=?",String.class,op()));}
     @Test void replayDoesNotFreezeOrIncrementAgain(){tx.commit(op(),commit);tx.commit(op(),commit);verify(store,times(1)).freeze(anyString(),anyString(),anyList());assertEquals(1L,db.queryForObject("SELECT current_revision FROM wx_3d_resource WHERE id=?",Long.class,id()));}
     @Test void differentCommitForSameOperationRejected(){tx.commit(op(),commit);ObjectNode changed=commit.deepCopy();changed.put("contentHash","b".repeat(64));assertThrows(ServiceException.class,()->tx.commit(op(),changed));}

@@ -17,7 +17,9 @@ public class ArtResourceController {
         return CommonResult.success(service.page(pageNum,pageSize));
     }
     @GetMapping("/resources/{resourceId}/current")
-    public CommonResult<?> current(@PathVariable String resourceId){return CommonResult.success(service.current(resourceId));}
+    public CommonResult<?> current(@PathVariable String resourceId, @RequestParam(required=false) String acceptedFormats){
+        return CommonResult.success(service.current(resourceId, acceptedFormats));
+    }
     @GetMapping("/resources/{resourceId}/file")
     public CommonResult<?> file(@PathVariable String resourceId,@RequestParam String revision,@RequestParam String contentHash,@RequestParam String path){
         return CommonResult.success(service.file(resourceId,revision,contentHash,path));

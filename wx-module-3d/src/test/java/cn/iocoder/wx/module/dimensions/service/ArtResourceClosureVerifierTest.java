@@ -22,14 +22,17 @@ class ArtResourceClosureVerifierTest {
     void verify()throws Exception{
         when(store.readManifest("resources/frozen/","packs.json")).thenReturn(json.writeValueAsBytes(packs));when(store.readManifest("resources/frozen/","catalog.json")).thenReturn(json.writeValueAsBytes(catalog));when(store.readManifest("resources/frozen/","lighting.json")).thenReturn(json.writeValueAsBytes(light));
         Map<String,String> entry=new HashMap<>(Map.of("packagePath","car.bundle","assetName","car","nativeManifestPath","native","catalogPath","catalog.json","packManifestPath","packs.json"));if(lighting)entry.put("lightingManifestPath","lighting.json");
-        closure.verify("resources/frozen/",new ArtResourceManifestVerifier.Verified("1","a".repeat(64),"b".repeat(64),"test","MODEL",entry,List.of(new ArtResourceManifestVerifier.FileSpec("car.bundle",10,"a".repeat(64))),10));
+        // 文件声明独立于目录里的摘要，保留错误摘要用例的检测能力。
+        var files=new ArrayList<ArtResourceManifestVerifier.FileSpec>();
+        for (JsonNode pack : packs.get("packs")) files.add(new ArtResourceManifestVerifier.FileSpec(pack.path("file").asText(),10,"a".repeat(64)));
+        closure.verify("resources/frozen/",new ArtResourceManifestVerifier.Verified("1","a".repeat(64),"b".repeat(64),"test","MODEL",entry,files,files.size()*10L));
     }
     @Test void plainModelPasses()throws Exception{verify();}
     @Test void existingUnityHashPrefixAndAssetCaseAreCompatible()throws Exception{((ObjectNode)packs.get("packs").get(0)).put("sha256","sha256:"+"a".repeat(64));((ArrayNode)packs.get("packs").get(0).get("assetNames")).set(0,json.getNodeFactory().textNode("CAR"));verify();}
     @Test void realLinkedNonDirectionalLayoutPasses()throws Exception{lighting=true;verify();}
     @Test void missingPackDependencyRejected(){((ArrayNode)packs.get("packs").get(0).get("dependencies")).add("missing");assertThrows(ServiceException.class,()->verify());}
     @Test void packageCycleRejected(){((ArrayNode)packs.get("packs").get(0).get("dependencies")).add("car");assertThrows(ServiceException.class,()->verify());}
-    @Test void resourceCycleRejected(){((ArrayNode)catalog.get("resources").get(0).get("dependencies")).add("model/car");assertThrows(ServiceException.class,()->verify());}
+    @Test void resourceSelfKeyCannotBePackageDependency(){((ArrayNode)catalog.get("resources").get(0).get("dependencies")).add("model/car");assertThrows(ServiceException.class,()->verify());}
     @Test void stalePackageHashRejected(){((ObjectNode)packs.get("packs").get(0)).put("sha256","b".repeat(64));assertThrows(ServiceException.class,()->verify());}
     @Test void assetNotInPackageRejected(){((ObjectNode)catalog.get("resources").get(0)).put("assetName","missing");assertThrows(ServiceException.class,()->verify());}
     @Test void lightingWrongModelRejected(){lighting=true;light.put("ownerResourceVersion","v2");assertThrows(ServiceException.class,()->verify());}
@@ -42,4 +45,99 @@ class ArtResourceClosureVerifierTest {
     @Test void nonAffineLayoutRejected(){lighting=true;((ArrayNode)light.get("placement").get("rootLocalToWorld")).set(15,json.getNodeFactory().numberNode(2));assertThrows(ServiceException.class,()->verify());}
     @Test void numericStringSchemaRejected(){lighting=true;light.put("rendererSchemaVersion","1");assertThrows(ServiceException.class,()->verify());}
     @Test void invalidUvScaleRejected(){lighting=true;((ArrayNode)light.get("renderers").get(0).get("lightmapScaleOffset")).set(0,json.getNodeFactory().numberNode(0));assertThrows(ServiceException.class,()->verify());}
+
+    /** 资源目录依赖来自 Unity 包图，包内多个模型必须引用相同的传递包依赖。 */
+    private void crossPackModels() {
+        var entrance=(ObjectNode)packs.get("packs").get(0);
+        entrance.putArray("dependencies").add("shared/materials");
+        ((ArrayNode)entrance.get("assetNames")).add("car-b");
+        var shared=entrance.deepCopy();
+        shared.put("packId","shared/materials").put("file","shared.bundle");
+        shared.putArray("dependencies");shared.putArray("assetNames").add("material");
+        ((ArrayNode)packs.get("packs")).add(shared);
+        ((ArrayNode)catalog.get("resources").get(0).get("dependencies")).add("shared/materials");
+        ((ArrayNode)catalog.get("resources").get(1).get("dependencies")).add("shared/materials");
+        var second=catalog.get("resources").get(0).deepCopy();
+        ((ObjectNode)second).put("key","model/car-b").put("assetName","car-b");
+        ((ArrayNode)catalog.get("resources")).add(second);
+    }
+
+    @Test void modelsInOnePackCanShareExternalPackageDependencies() throws Exception { crossPackModels();verify(); }
+    @Test void missingResourcePackageDependencyRejected() {
+        crossPackModels();
+        for(JsonNode resource:catalog.get("resources")) ((ObjectNode)resource).putArray("dependencies");
+        assertThrows(ServiceException.class,()->verify());
+    }
+    @Test void resourceKeyCannotReplacePackageDependency() {
+        crossPackModels();
+        for(JsonNode resource:catalog.get("resources")) ((ObjectNode)resource).putArray("dependencies");
+        ((ObjectNode)catalog.get("resources").get(0)).putArray("dependencies").add("texture/light");
+        assertThrows(ServiceException.class,()->verify());
+    }
+    @Test void duplicateResourcePackageDependencyRejected() {
+        crossPackModels();((ArrayNode)catalog.get("resources").get(0).get("dependencies")).add("shared/materials");
+        assertThrows(ServiceException.class,()->verify());
+    }
+    @Test void sharedPackageCycleRejected() {
+        crossPackModels();((ObjectNode)packs.get("packs").get(1)).putArray("dependencies").add("car");
+        assertThrows(ServiceException.class,()->verify());
+    }
+
+    /** 使用真实生产构建的包图；非 Web 平台仅在内存适配平台门禁，不代表该原生包可在 Web 加载。 */
+    @Test void unityGeneratedMultiModelCatalogUsesPackageIds() throws Exception {
+        String root=System.getProperty("bar.fixture.root");
+        Assumptions.assumeTrue(root!=null,"需要显式提供 Unity 实际构建产物");
+        var directory=java.nio.file.Path.of(root);
+        packs=(ObjectNode)json.readTree(java.nio.file.Files.readAllBytes(directory.resolve("ArtPackManifest.json")));
+        catalog=(ObjectNode)json.readTree(java.nio.file.Files.readAllBytes(directory.resolve("ArtResourceCatalog.json")));
+        assertEquals(3,catalog.get("resources").size());
+        assertTrue(catalog.get("resources").get(0).get("dependencies").size()>0);
+        // 此用例隔离包图合同，原始文件、包 ID、依赖、资产路径及摘要均保持不变。
+        // 平台兼容仍由原有平台门禁测试和目标 Player 原生验收负责。
+        packs.put("platform","WebGL");catalog.put("platform","WebGL");
+        for(JsonNode pack:packs.get("packs")) ((ObjectNode)pack).put("platform","WebGL");
+        when(store.readManifest("resources/frozen/","packs.json")).thenReturn(json.writeValueAsBytes(packs));
+        when(store.readManifest("resources/frozen/","catalog.json")).thenReturn(json.writeValueAsBytes(catalog));
+        var files=new ArrayList<ArtResourceManifestVerifier.FileSpec>();
+        for(JsonNode pack:packs.get("packs")) files.add(new ArtResourceManifestVerifier.FileSpec(pack.path("file").asText(),
+                java.nio.file.Files.size(directory.resolve(pack.path("file").asText())),pack.path("sha256").asText().replace("sha256:","")));
+        int checked=0;
+        for(JsonNode model:catalog.get("resources")) {
+            String file=null;
+            for(JsonNode pack:packs.get("packs")) if(pack.path("packId").equals(model.path("packId"))) file=pack.path("file").asText();
+            assertNotNull(file);
+            var entry=Map.of("packagePath",file,"assetName",model.path("assetName").asText(),"nativeManifestPath","native",
+                    "catalogPath","catalog.json","packManifestPath","packs.json");
+            closure.verify("resources/frozen/",new ArtResourceManifestVerifier.Verified("1","a".repeat(64),"b".repeat(64),"test","MODEL",entry,files,files.stream().mapToLong(ArtResourceManifestVerifier.FileSpec::size).sum()));
+            checked++;
+        }
+        assertEquals(3,checked);
+    }
+
+    /** 原生场景携带自己的烘焙数据，公开节点随同一个冻结修订验证。 */
+    private void verifyScene(String nodes, boolean orphan) throws Exception {
+        String scene = "Assets/AVP8.unity", prefix = "resources/frozen/";
+        String digest = "a".repeat(64);
+        var root = (ObjectNode) packs.get("packs").get(0);
+        root.put("packId", "avp8").putArray("assetNames").add(scene);
+        if (orphan) ((ArrayNode) packs.get("packs")).add(root.deepCopy().put("packId", "orphan").put("file", "other.bundle"));
+        catalog.putArray("resources").addObject().put("key", "scene/avp8").put("kind", "Scene")
+                .put("packId", "avp8").put("assetName", scene).put("resourceVersion", "v1").putArray("dependencies");
+        when(store.readManifest(prefix,"packs.json")).thenReturn(json.writeValueAsBytes(packs));
+        when(store.readManifest(prefix,"catalog.json")).thenReturn(json.writeValueAsBytes(catalog));
+        when(store.readManifest(prefix,"scene-nodes.json")).thenReturn(nodes.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var paths = new ArrayList<>(List.of("car.bundle", "native", "catalog.json", "packs.json", "scene-nodes.json"));
+        if (orphan) paths.add("other.bundle");
+        var files = paths.stream().map(path -> new ArtResourceManifestVerifier.FileSpec(path,10,digest)).toList();
+        var entry = Map.of("packagePath","car.bundle","assetName",scene,"nativeManifestPath","native",
+                "catalogPath","catalog.json","packManifestPath","packs.json","sceneNodesPath","scene-nodes.json");
+        closure.verify(prefix,new ArtResourceManifestVerifier.Verified("1",digest,digest,"test","SCENE",entry,files,files.size()*10L));
+    }
+
+    private static final String SCENE_NODES = """
+            {"schemaVersion":1,"scenePath":"Assets/AVP8.unity","nodes":[{"id":"guestroom-furniture","hierarchy":["3D FURNITURE","GUESTROOM"]}]}
+            """;
+    @Test void nativeSceneNodesBelongToFrozenClosure() throws Exception { verifyScene(SCENE_NODES,false); }
+    @Test void orphanSceneBundleIsRejected() { assertThrows(ServiceException.class,()->verifyScene(SCENE_NODES,true)); }
+    @Test void sceneNodesMustMatchEntry() { assertThrows(ServiceException.class,()->verifyScene(SCENE_NODES.replace("AVP8.unity","Another.unity"),false)); }
 }

@@ -21,6 +21,7 @@ public class ArtResourceClosureVerifier {
         if(!"WebGL".equals(text(packs,"platform")) || !"WebGL".equals(text(catalog,"platform"))) fail();
         Map<String,JsonNode> packIndex=index(packs.get("packs"),"packId");
         Map<String,JsonNode> resources=index(catalog.get("resources"),"key");
+        Map<String,Set<String>> packDependencies=new HashMap<>();
         Set<String> paths=new HashSet<>();
         store.verifyUnityHeader(prefix,verified.entry().get("nativeManifestPath"));
         for(JsonNode pack:packIndex.values()){
@@ -29,13 +30,17 @@ public class ArtResourceClosureVerifier {
                 || !pack.path("size").isIntegralNumber() || pack.path("size").asLong()!=actual.size()
                 || !text(pack,"unityHash").matches("[0-9a-fA-F]{32}") || !"WebGL".equals(text(pack,"platform")))fail();
             strings(pack.get("assetNames"));
+            packDependencies.put(text(pack,"packId"),strings(pack.get("dependencies")));
             store.verifyUnityHeader(prefix,file);
         }
-        graph(packIndex);graph(resources);
+        // Unity 资源目录保存的是所属包的原生传递依赖，不能按业务资源键再次建图。
+        // 包依赖只解析一次，同包多个模型复用同一集合；循环与悬空仍由包图校验拒绝。
+        graph(packDependencies);
         JsonNode owner=null;
         for(JsonNode resource:resources.values()){
             JsonNode pack=packIndex.get(text(resource,"packId"));
             if(pack==null || strings(pack.get("assetNames")).stream().noneMatch(name->name.equalsIgnoreCase(text(resource,"assetName"))))fail();
+            if(!strings(resource.get("dependencies")).equals(packDependencies.get(text(resource,"packId"))))fail();
             text(resource,"resourceVersion");
             if(text(resource,"assetName").equals(verified.entry().get("assetName"))
                 && text(pack,"file").equals(verified.entry().get("packagePath"))) {
@@ -43,10 +48,58 @@ public class ArtResourceClosureVerifier {
             }
         }
         if(owner==null || !text(owner,"kind").equalsIgnoreCase(verified.kind().equals("COMPOSITION")?"Model":verified.kind()))fail();
+        if ("SCENE".equals(verified.kind())) {
+            verifyScene(prefix, verified, owner, packIndex, resources, paths, files);
+            return;
+        }
         if(verified.entry().containsKey("lightingManifestPath")){
             JsonNode light=manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
             lighting(light,owner,resources);
         }else if(resources.values().stream().anyMatch(row->text(row,"kind").equalsIgnoreCase("Lighting")))fail();
+    }
+
+    private void verifyScene(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode owner,
+                             Map<String,JsonNode> packs, Map<String,JsonNode> resources, Set<String> paths,
+                             Map<String,ArtResourceManifestVerifier.FileSpec> files) {
+        if (resources.size() != 1) fail();
+        String entrance = text(owner, "packId");
+        if (!strings(owner.get("dependencies")).equals(strings(packs.get(entrance).get("dependencies")))) fail();
+        Set<String> reachable = new HashSet<>();
+        ArrayDeque<String> pending = new ArrayDeque<>();
+        reachable.add(entrance);
+        pending.add(entrance);
+        // 目录只有一个原生场景。纹理等依赖由包图管理，必须全部从入口可达。
+        while (!pending.isEmpty()) {
+            for (String dependency : strings(packs.get(pending.remove()).get("dependencies"))) {
+                if (reachable.add(dependency)) pending.add(dependency);
+            }
+        }
+        if (!reachable.equals(packs.keySet())) fail();
+        for (String key : List.of("nativeManifestPath","catalogPath","packManifestPath","sceneNodesPath")) {
+            String path = verified.entry().get(key);
+            if (path == null || !paths.add(path)) fail();
+        }
+        if (!paths.equals(files.keySet())) fail();
+        JsonNode document = manifest.parse(store.readManifest(prefix, verified.entry().get("sceneNodesPath")));
+        version(document);
+        if (!document.isObject() || document.size() != 3 || !verified.entry().get("assetName").equals(text(document,"scenePath"))) fail();
+        JsonNode nodes = document.get("nodes");
+        if (nodes == null || !nodes.isArray() || nodes.size() > 4096) fail();
+        Set<String> ids = new HashSet<>();
+        Set<List<String>> hierarchies = new HashSet<>();
+        for (JsonNode node : nodes) {
+            String id = text(node, "id");
+            if (!node.isObject() || node.size() != 2 || !id.matches("[a-z0-9][a-z0-9._-]{0,127}") || !ids.add(id)) fail();
+            JsonNode hierarchy = node.get("hierarchy");
+            array(hierarchy, 64);
+            List<String> names = new ArrayList<>(hierarchy.size());
+            for (JsonNode segment : hierarchy) {
+                String value = segment.asText();
+                if (!segment.isTextual() || value.isBlank() || value.length() > 256 || value.codePoints().anyMatch(Character::isISOControl)) fail();
+                names.add(value);
+            }
+            if (!hierarchies.add(names)) fail();
+        }
     }
     private static void lighting(JsonNode light,JsonNode owner,Map<String,JsonNode> resources){
         version(light);
@@ -80,10 +133,10 @@ public class ArtResourceClosureVerifier {
     }
     /** 复用Unity已有包清单的sha256:表示，外层主清单仍使用纯64位小写摘要。 */
     private static String hash(String value){String result=value.startsWith("sha256:")?value.substring(7):value;if(!ArtResourceManifestVerifier.digest(result))fail();return result;}
-    private static void graph(Map<String,JsonNode> index){
+    private static void graph(Map<String,Set<String>> index){
         Map<String,Integer> remaining=new HashMap<>();Map<String,List<String>> incoming=new HashMap<>();
         for(var row:index.entrySet()){
-            Set<String> deps=strings(row.getValue().get("dependencies"));remaining.put(row.getKey(),deps.size());
+            Set<String> deps=row.getValue();remaining.put(row.getKey(),deps.size());
             for(String dep:deps){if(!index.containsKey(dep))fail();incoming.computeIfAbsent(dep,k->new ArrayList<>()).add(row.getKey());}
         }
         ArrayDeque<String> queue=new ArrayDeque<>();remaining.forEach((key,value)->{if(value==0)queue.add(key);});int count=0;
