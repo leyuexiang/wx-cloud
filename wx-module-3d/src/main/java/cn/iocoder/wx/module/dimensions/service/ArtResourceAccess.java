@@ -34,6 +34,11 @@ public class ArtResourceAccess {
         if (!allowed) throw ServiceException.of(ADMIN_REQUIRED);
     }
 
+    /** 新版 Unity 发布入口按认证端固定归属，平台身份与公共所有者分开。 */
+    String unityModelScope(Actor actor) {
+        return isPlatformTenant(actor.tenant()) ? "GLOBAL_SYSTEM" : "TENANT_SHARED";
+    }
+
     /** 跨租户目录及授权复用平台租户与超级管理员角色的双重检查。 */
     public boolean isPlatformAdministrator(Actor actor) {
         return isPlatformTenant(actor.tenant())

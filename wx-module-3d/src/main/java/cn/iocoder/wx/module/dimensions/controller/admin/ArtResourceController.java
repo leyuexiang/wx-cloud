@@ -24,6 +24,18 @@ public class ArtResourceController {
     }
     @PostMapping("/resource-operations")
     public CommonResult<?> create(@RequestBody byte[] body){return CommonResult.success(service.create(parser.parse(body)));}
+    /** 新版 Unity 编辑器按可信登录端首次创建，或以已匹配的稳定绑定申请替换。 */
+    @PostMapping("/resource-operations/unity")
+    public CommonResult<?> createUnity(@RequestBody byte[] body) {
+        return CommonResult.success(service.createUnity(parser.parse(body)));
+    }
+
+    /** 批量解析本地模型的当前修订，沿用模型编辑权限及资源范围维护权限。 */
+    @PostMapping("/resources/unity-bindings/match")
+    public CommonResult<?> matchUnity(@RequestBody byte[] body) {
+        return CommonResult.success(service.matchUnity(parser.parse(body)));
+    }
+
     @GetMapping("/resource-operations/{operationId}")
     public CommonResult<?> operation(@PathVariable String operationId){return CommonResult.success(service.operation(operationId));}
     @PostMapping("/resource-operations/{operationId}/cancel")

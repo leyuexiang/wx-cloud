@@ -53,6 +53,23 @@ public class Dim3dModel extends Dim3dResourceBaseEntity {
     @JsonProperty(access = JsonProperty.Access.READ_ONLY)
     private String downloadExpiresAt;
 
+    /** 仅由归属匹配的已发布文件投影，禁止目录表单写入来源、格式或修订。 */
+    @TableField(exist = false)
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    private String uploadSource;
+    @TableField(exist = false)
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    private String contentFormat;
+    @TableField(exist = false)
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+    private Long revision;
+
+    /** 旧网页来源的持久值兼容已部署导入服务，对外统一源枚举。 */
+    public static String publicUploadSource(Object source) {
+        if ("WEB_UPLOAD".equals(source) || "WEB".equals(source)) return "WEB";
+        return "UNITY_EDITOR".equals(source) ? "UNITY_EDITOR" : null;
+    }
+
     /** 可选输入记录出现状态，编辑省略时保留旧值，显式空值用于清空；只服务于请求适配。 */
     @TableField(exist = false)
     @JsonIgnore

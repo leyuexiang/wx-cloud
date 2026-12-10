@@ -63,6 +63,7 @@ public class ArtResourceTransactionService {
         Map<String,Object> reserved=tx(()->{
             var op=operation(operation,actor,true);ObjectNode state=state(op);
             String type=(String)op.get("operation_type");
+            if (state.has("unityProjectKey")) resources.requireUnityOperationPermission(type);
             if(Set.of("CREATE","REPLACE").contains(type)){
                 exact(body,Set.of("manifestPath","manifestSha256","contentHash","contentFormat","platform","appCompatibility"));
                 ArtResourceManifestVerifier.requirePath(text(body,"manifestPath"));
@@ -113,7 +114,8 @@ public class ArtResourceTransactionService {
         String frozen=op.get("storage_prefix")+"frozen/"+op.get("attempt")+"/";
         store.freeze(stage,frozen,List.copyOf(expected.values()));
         // 检查冻结后的JSON关联，不能依赖可能仍可写入的暂存清单。
-        closure.verify(frozen,checked);
+        if (state.has("unityProjectKey")) closure.verify(frozen, checked, state);
+        else closure.verify(frozen, checked);
         Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format","unity.assetbundle.v1");pointer.put("platform","WebGL");pointer.put("app_compatibility",checked.compatibility());pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
     }
     private Map<String,Object> restore(Map<String,Object> op,ObjectNode state,ArtResourceAccess.Actor actor){
@@ -138,6 +140,11 @@ public class ArtResourceTransactionService {
         if(revision!=((Number)op.get("expected_revision")).longValue()){
             jdbc.update("UPDATE wx_3d_resource_operation SET status='CONFLICT',error_code=? WHERE id=?",String.valueOf(REVISION_CONFLICT.getCode()),operation);return false;
         }
+        // 原入口早期预留的操作也不能绕过已补录的 Unity 绑定。
+        ObjectNode candidate = state(op);
+        if (type.equals("REPLACE") && resource.get("unity_project_key") != null && !candidate.has("unityProjectKey"))
+            throw ServiceException.of(INVALID_OPERATION_STATE);
+        if (candidate.has("unityProjectKey")) resources.verifyUnityCommit(actor, resource, candidate, type);
         if(revision==Long.MAX_VALUE)throw ServiceException.of(REVISION_CONFLICT);
         if(!type.equals("RESTORE")&&!"0".equals(resource.get("del_flag")))throw ServiceException.of(RESOURCE_DELETED);
         if(pointer.containsKey("kind")&&!pointer.get("kind").toString().equalsIgnoreCase(resource.get("resource_type").toString()))throw ServiceException.of(INVALID_CLOSURE);
@@ -195,6 +202,12 @@ public class ArtResourceTransactionService {
                 throw ServiceException.of(NOT_VISIBLE);
             }
             previous = targets.get(0);
+            Object previousResource = previous.get("resource_id");
+            if (previousResource != null) {
+                // 异步网页转换最终提交也拦截替换原生目录，避免较早的请求在绑定后迟到回写。
+                jdbc.queryForList("SELECT upload_source,content_format FROM wx_3d_resource WHERE id=?", previousResource)
+                        .forEach(Dim3dModelWriteService::requireFileExchangeAllowed);
+            }
             String oldScope = "SYSTEM".equals(previous.get("resource_belong")) ? "GLOBAL_SYSTEM" : "TENANT_SHARED";
             access.maintain(actor, oldScope, previous.get("tenant_id").toString());
             // 确认后的另一次目录换文件或归属变更使本次提交冲突，旧目录和候选资源一并回滚。

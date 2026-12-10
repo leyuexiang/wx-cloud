@@ -12,7 +12,12 @@ import static cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.*;
 public class ArtResourceClosureVerifier {
     @Resource private ArtResourceObjectStore store;
     @Resource private ArtResourceManifestVerifier manifest;
-    public void verify(String prefix,ArtResourceManifestVerifier.Verified verified){
+    public void verify(String prefix, ArtResourceManifestVerifier.Verified verified) {
+        verify(prefix, verified, null);
+    }
+
+    /** 绑定发布从原有闭包校验已定位的入口核对构建身份，旧资源闭包不增加必填字段。 */
+    void verify(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode binding) {
         Map<String,ArtResourceManifestVerifier.FileSpec> files=new HashMap<>();
         verified.files().forEach(file->files.put(file.path(),file));
         JsonNode packs=manifest.parse(store.readManifest(prefix,verified.entry().get("packManifestPath")));
@@ -43,11 +48,22 @@ public class ArtResourceClosureVerifier {
             }
         }
         if(owner==null || !text(owner,"kind").equalsIgnoreCase(verified.kind().equals("COMPOSITION")?"Model":verified.kind()))fail();
+        if (binding != null) verifyUnityBinding(verified, owner, binding);
         if(verified.entry().containsKey("lightingManifestPath")){
             JsonNode light=manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
             lighting(light,owner,resources);
         }else if(resources.values().stream().anyMatch(row->text(row,"kind").equalsIgnoreCase("Lighting")))fail();
     }
+    private static void verifyUnityBinding(ArtResourceManifestVerifier.Verified verified, JsonNode owner, JsonNode binding) {
+        String localId = text(binding, "unityResourceId");
+        if (!"MODEL".equals(verified.kind()) || !("model/" + localId).equals(text(owner, "key"))
+                || !localId.equals(text(owner, "legacyId"))
+                || !text(binding, "unityProjectKey").equals(text(owner, "unityProjectKey"))
+                || !text(binding, "unityPrefabGuid").equalsIgnoreCase(text(owner, "unityPrefabGuid"))) {
+            throw ServiceException.of(UNITY_BINDING_CONFLICT);
+        }
+    }
+
     private static void lighting(JsonNode light,JsonNode owner,Map<String,JsonNode> resources){
         version(light);
         if(integer(light.get("rendererSchemaVersion"))!=1 || !text(light,"ownerResourceKey").equals(text(owner,"key"))

@@ -1,6 +1,8 @@
 package cn.iocoder.wx.module.dimensions.service;
 
 import cn.iocoder.wx.framework.common.exception.ServiceException;
+import cn.iocoder.wx.framework.security.core.service.SecurityFrameworkService;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,6 +30,7 @@ public class ArtResourceService {
     @Resource private ModelResourceManifestVerifier modelVerifier;
     @Resource private ObjectMapper json;
     @Resource private PlatformTransactionManager transactions;
+    @Resource private SecurityFrameworkService security;
     private static final String VISIBLE = " ((resource_scope='GLOBAL_SYSTEM' AND tenant_id='0') OR (resource_scope='TENANT_SHARED' AND tenant_id=?)) ";
     private static final String SUMMARY = "id,resource_name,resource_type,resource_scope,current_revision,content_hash";
 
@@ -98,8 +101,19 @@ public class ArtResourceService {
         JsonNode snapshot = committedSnapshot(id, revision, hash, row);
         String prefix = snapshot.path("storage_prefix").asText();
         String manifest = snapshot.path("manifest_path").asText();
-        var checked = modelVerifier.verify(store.readManifest(prefix, manifest), id,
-                snapshot.path("manifest_sha256").asText(), manifest);
+        String manifestSha = snapshot.path("manifest_sha256").asText();
+        byte[] bytes = store.readManifest(prefix, manifest);
+        if ("unity.assetbundle.v1".equals(snapshot.path("content_format").asText())) {
+            // 原生受管模型的文件详情只提供已校验的包入口元信息，真正下载仍使用播放器签发链路。
+            var checked = verifier.verify(bytes, id, manifestSha, manifest);
+            if (!"MODEL".equals(checked.kind()) || !hash.equals(checked.contentHash())
+                    || !"WebGL".equals(snapshot.path("platform").asText())
+                    || !checked.compatibility().equals(snapshot.path("app_compatibility").asText())) {
+                throw ServiceException.of(CHECKSUM_MISMATCH);
+            }
+            return new ModelEntry(prefix, checked.entry().get("packagePath"));
+        }
+        var checked = modelVerifier.verify(bytes, id, manifestSha, manifest);
         // 入口、格式、运行平台和兼容标识均以已提交快照为准，失配时拒绝提供路径或下载授权。
         if (!hash.equals(checked.contentHash()) || !checked.contentFormat().equals(snapshot.path("content_format").asText())
                 || !"WebGL".equals(snapshot.path("platform").asText())
@@ -168,7 +182,130 @@ public class ArtResourceService {
     public Map<String,Object> createModelImport(JsonNode body) {
         return create(body,true);
     }
-    private Map<String,Object> create(JsonNode body,boolean modelImport) {
+    private Map<String,Object> create(JsonNode body, boolean modelImport) {
+        return create(body, modelImport, null);
+    }
+
+    /**
+     * 来自 Unity 专用入口的绑定信息和服务器资源身份分开校验，调用方不能指定来源或归属。
+     * 匹配与写入共享身份范围及编号语义。旧原生发布入口保留其原有不带绑定的创建行为。
+     */
+    public Map<String,Object> createUnity(JsonNode body) {
+        String type = text(body, "operationType", 16);
+        boolean creating = "CREATE".equals(type);
+        if (!creating && !"REPLACE".equals(type)) bad();
+        fields(body, creating
+                ? Set.of("operationId", "operationType", "metadata", "unityProjectKey", "unityResourceId", "unityPrefabGuid")
+                : Set.of("operationId", "operationType", "resourceId", "expectedRevision", "unityProjectKey", "unityResourceId", "unityPrefabGuid"));
+        var binding = new UnityBinding(projectKey(body), unityNumber(body), prefabGuid(body));
+        requireUnityOperationPermission(type);
+        return create(body, false, binding);
+    }
+
+    /** 合批查询至多一次访问数据库，保留请求顺序，未知目标不泄露其他项目或租户的编号。 */
+    public Map<String,Object> matchUnity(JsonNode body) {
+        requireModelPermission("dim3d:model:edit");
+        fields(body, Set.of("unityProjectKey", "items"));
+        String project = projectKey(body);
+        JsonNode items = body.get("items");
+        if (!items.isArray() || items.isEmpty() || items.size() > 500) bad();
+        var requests = new ArrayList<UnityBinding>(items.size());
+        var numbers = new LinkedHashSet<Long>();
+        for (JsonNode item : items) {
+            fields(item, Set.of("unityResourceId", "unityPrefabGuid"));
+            var binding = new UnityBinding(project, unityNumber(item), prefabGuid(item));
+            requests.add(binding);
+            numbers.add(binding.number());
+        }
+        var actor = access.actor();
+        String scope = access.unityModelScope(actor);
+        String owner = owner(actor, scope);
+        access.maintain(actor, scope, owner);
+        var rows = new HashMap<Long,Map<String,Object>>();
+        for (var row : unityRows(scope, owner, project, numbers)) {
+            rows.put(((Number) row.get("unity_resource_id")).longValue(), row);
+        }
+        return Map.of("items", requests.stream().map(binding -> {
+            var row = rows.get(binding.number());
+            var result = new LinkedHashMap<String,Object>();
+            result.put("unityResourceId", Long.toString(binding.number()));
+            result.put("unityPrefabGuid", binding.guid());
+            String status;
+            if (row == null) status = "MISSING";
+            else if (!binding.guid().equals(row.get("unity_prefab_guid"))) status = "BINDING_CONFLICT";
+            else if (!unityReady(row)) status = "UNAVAILABLE";
+            else {
+                status = "MATCHED";
+                result.put("resourceId", row.get("id").toString());
+                result.put("currentRevision", row.get("current_revision").toString());
+            }
+            result.put("status", status);
+            return result;
+        }).toList());
+    }
+
+    /** 相同绑定可由其他获授权账号创建替换操作，具体操作仍只允许原操作者提交或恢复。 */
+    void requireUnityOperationPermission(String type) {
+        requireModelPermission("CREATE".equals(type) ? "dim3d:model:add" : "dim3d:model:edit");
+    }
+
+    private void requireModelPermission(String permission) {
+        if (!security.hasPermission(permission)) throw ServiceException.of(ADMIN_REQUIRED);
+    }
+
+    private record UnityBinding(String project, long number, String guid) {
+        private ObjectNode descriptor(ObjectMapper mapper) {
+            return mapper.createObjectNode().put("unityProjectKey", project)
+                    .put("unityResourceId", Long.toString(number)).put("unityPrefabGuid", guid);
+        }
+    }
+
+    private static String projectKey(JsonNode body) {
+        String value = text(body, "unityProjectKey", 64);
+        if (!value.matches("[A-Za-z0-9._-]{1,64}")) bad();
+        return value;
+    }
+
+    private static long unityNumber(JsonNode body) {
+        return revision(text(body, "unityResourceId", 19));
+    }
+
+    private static String prefabGuid(JsonNode body) {
+        String value = text(body, "unityPrefabGuid", 32);
+        if (!value.matches("[0-9a-fA-F]{32}")) bad();
+        return value.toLowerCase(Locale.ROOT);
+    }
+
+    private static String owner(ArtResourceAccess.Actor actor, String scope) {
+        return "GLOBAL_SYSTEM".equals(scope) ? "0" : Long.toString(actor.tenant());
+    }
+
+    /** 单索引范围内匹配绑定，同租户和统一系统归属共享绑定；不使用创建者筛选操作目标。 */
+    private List<Map<String,Object>> unityRows(String scope, String owner, String project, Collection<Long> numbers) {
+        var args = new ArrayList<Object>(numbers.size() + 3);
+        args.add(scope);
+        args.add(owner);
+        args.add(project);
+        args.addAll(numbers);
+        return jdbc.queryForList("""
+                SELECT r.id,r.unity_resource_id,r.unity_prefab_guid,r.content_state,r.content_format,r.current_revision,
+                       r.del_flag,EXISTS(SELECT 1 FROM wx_3d_model m
+                           WHERE m.resource_id=r.id AND m.tenant_id=r.tenant_id AND m.del_flag='0'
+                             AND m.resource_belong=CASE r.resource_scope
+                                   WHEN 'GLOBAL_SYSTEM' THEN 'SYSTEM' ELSE 'MINE' END) AS directory_ready
+                FROM wx_3d_resource r WHERE r.upload_source='UNITY_EDITOR' AND r.resource_type='MODEL'
+                  AND r.resource_scope=? AND r.tenant_id=? AND r.unity_project_key=? AND r.unity_resource_id IN (
+                """ + String.join(",", Collections.nCopies(numbers.size(), "?")) + ")", args.toArray());
+    }
+
+    private static boolean unityReady(Map<String,Object> row) {
+        Object directory = row.get("directory_ready");
+        return "READY".equals(row.get("content_state")) && "0".equals(row.get("del_flag"))
+                && "unity.assetbundle.v1".equals(row.get("content_format"))
+                && (Boolean.TRUE.equals(directory) || directory instanceof Number flag && flag.intValue() != 0);
+    }
+
+    private Map<String,Object> create(JsonNode body, boolean modelImport, UnityBinding binding) {
         var actor=access.actor();
         String operation=text(body,"operationId",36);
         if(!operation.matches("[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) bad();
@@ -176,15 +313,17 @@ public class ArtResourceService {
         if(!Set.of("CREATE","REPLACE","DELETE","RESTORE").contains(type)) bad();
         boolean creating=type.equals("CREATE");
         if(modelImport && !Set.of("CREATE","REPLACE").contains(type)) bad();
-        fields(body,creating?Set.of("operationId","operationType","resourceScope","metadata"):
+        if (binding == null) fields(body,creating?Set.of("operationId","operationType","resourceScope","metadata"):
             type.equals("RESTORE")?Set.of("operationId","operationType","resourceId","expectedRevision","snapshotOperationId"):
             Set.of("operationId","operationType","resourceId","expectedRevision"));
         if(creating) {
-            String scope=text(body,"resourceScope",20);
-            access.maintain(actor,scope,scope.equals("GLOBAL_SYSTEM")?"0":Long.toString(actor.tenant()));
+            String scope = binding == null ? text(body, "resourceScope", 20) : access.unityModelScope(actor);
+            access.maintain(actor, scope, owner(actor, scope));
             var meta=body.get("metadata");fields(meta,Set.of("resourceName","resourceType","assetName"));
             text(meta,"resourceName",150);text(meta,"assetName",150);
-            if(!Set.of("MODEL","SPRITE","LIGHTING","COMPOSITION").contains(text(meta,"resourceType",20))) bad();
+            String resourceType = text(meta, "resourceType", 20);
+            if (!Set.of("MODEL", "SPRITE", "LIGHTING", "COMPOSITION").contains(resourceType)
+                    || binding != null && !"MODEL".equals(resourceType)) bad();
         } else { id(text(body,"resourceId",19)); revision(text(body,"expectedRevision",19)); }
         if(type.equals("RESTORE")) {
             String snapshot=text(body,"snapshotOperationId",36);
@@ -194,18 +333,38 @@ public class ArtResourceService {
         // 并发同号插入失败后先回滚，再查询原操作，避免在已标记回滚的事务中继续写入。
         try { return new TransactionTemplate(transactions).execute(status -> {
             var existing=operationRows(operation,actor);
-            if(!existing.isEmpty()) return replayMode(existing.get(0),actor,hash,modelImport);
+            if(!existing.isEmpty()) return replayMode(existing.get(0), actor, hash, modelImport, binding);
             long resource; String scope,owner; long expected=0;
             if(creating) {
-                resource=IdWorker.getId(); scope=body.get("resourceScope").asText();
-                owner=scope.equals("GLOBAL_SYSTEM")?"0":Long.toString(actor.tenant());
+                resource = IdWorker.getId();
+                scope = binding == null ? body.get("resourceScope").asText() : access.unityModelScope(actor);
+                owner = owner(actor, scope);
                 var m=body.get("metadata");
-                jdbc.update("INSERT INTO wx_3d_resource(id,resource_name,resource_type,asset_name,resource_relative_path,resource_scope,tenant_id,content_state,create_by) VALUES(?,?,?,?,?,?,?,'PENDING',?)",
-                    resource,m.get("resourceName").asText(),m.get("resourceType").asText(),m.get("assetName").asText(),"",scope,owner,actor.user());
+                if (binding == null) {
+                    jdbc.update("INSERT INTO wx_3d_resource(id,resource_name,resource_type,asset_name,resource_relative_path,resource_scope,tenant_id,content_state,create_by) VALUES(?,?,?,?,?,?,?,'PENDING',?)",
+                            resource, m.get("resourceName").asText(), m.get("resourceType").asText(), m.get("assetName").asText(), "", scope, owner, actor.user());
+                } else {
+                    // 服务端来源与唯一绑定写在同一个资源 INSERT 中，竞争创建由唯一键裁决。
+                    jdbc.update("""
+                            INSERT INTO wx_3d_resource(id,resource_name,resource_type,asset_name,resource_relative_path,
+                                resource_scope,tenant_id,content_state,create_by,upload_source,unity_project_key,unity_resource_id,unity_prefab_guid)
+                            VALUES(?,?,?,?,?,?,?,'PENDING',?,'UNITY_EDITOR',?,?,?)
+                            """, resource, m.get("resourceName").asText(), m.get("resourceType").asText(), m.get("assetName").asText(),
+                            "", scope, owner, actor.user(), binding.project(), binding.number(), binding.guid());
+                }
             } else {
-                var row=visible(body.get("resourceId").asText(),actor,type.equals("RESTORE"));
-                if(!modelImport && type.equals("REPLACE") && "WEB_UPLOAD".equals(row.get("upload_source")))
-                    throw ServiceException.of(INVALID_OPERATION_STATE);
+                var row = visible(body.get("resourceId").asText(), actor, type.equals("RESTORE"));
+                if (type.equals("REPLACE")) {
+                    if (binding != null) {
+                        var verified = requireUnityReplacement(actor, binding, row.get("id").toString());
+                        if (!Objects.equals(verified.get("current_revision"), row.get("current_revision")))
+                            throw ServiceException.of(REVISION_CONFLICT);
+                    } else if ("UNITY_EDITOR".equals(row.get("upload_source"))
+                            && (modelImport || row.get("unity_project_key") != null)
+                            || !modelImport && "WEB_UPLOAD".equals(row.get("upload_source"))) {
+                        throw ServiceException.of(INVALID_OPERATION_STATE);
+                    }
+                }
                 scope=(String)row.get("resource_scope"); owner=(String)row.get("tenant_id");
                 access.maintain(actor,scope,owner);
                 if(!"READY".equals(row.get("content_state"))) throw ServiceException.of(LEGACY_UNCLASSIFIED);
@@ -223,15 +382,52 @@ public class ArtResourceService {
             }
             jdbc.update("INSERT INTO wx_3d_resource_operation(id,resource_id,operation_type,resource_scope,tenant_id,operator_id,request_hash,expected_revision,storage_prefix,candidate_descriptor,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 operation,resource,type,scope,owner,actor.user(),hash,expected,prefix,
-                modelImport?"{\"modelImport\":true}":type.equals("RESTORE")?"{\"snapshotOperationId\":\""+body.get("snapshotOperationId").asText()+"\"}":null,
+                binding != null ? binding.descriptor(json).toString()
+                        : modelImport ? "{\"modelImport\":true}"
+                        : type.equals("RESTORE") ? "{\"snapshotOperationId\":\"" + body.get("snapshotOperationId").asText() + "\"}" : null,
                 Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC).plusHours(1)));
             return view(operationRows(operation,actor).get(0));
         }); } catch(DuplicateKeyException ex) {
-            var rows=operationRows(operation,actor);
-            if(rows.isEmpty()) throw ServiceException.of(NOT_VISIBLE);
-            return replayMode(rows.get(0),actor,hash,modelImport);
+            var rows = operationRows(operation, actor);
+            if (!rows.isEmpty()) return replayMode(rows.get(0), actor, hash, modelImport, binding);
+            if (binding != null && creating) {
+                String scope = access.unityModelScope(actor);
+                var bound = unityRows(scope, owner(actor, scope), binding.project(), List.of(binding.number()));
+                if (!bound.isEmpty()) {
+                    var row = bound.get(0);
+                    throw ServiceException.of(binding.guid().equals(row.get("unity_prefab_guid")) ? UNITY_BINDING_EXISTS : UNITY_BINDING_CONFLICT);
+                }
+            }
+            throw ServiceException.of(NOT_VISIBLE);
         }
     }
+    private Map<String,Object> requireUnityReplacement(ArtResourceAccess.Actor actor, UnityBinding binding, String resourceId) {
+        String scope = access.unityModelScope(actor);
+        var rows = unityRows(scope, owner(actor, scope), binding.project(), List.of(binding.number()));
+        if (rows.isEmpty()) throw ServiceException.of(UNITY_BINDING_UNAVAILABLE);
+        var row = rows.get(0);
+        if (!binding.guid().equals(row.get("unity_prefab_guid"))) throw ServiceException.of(UNITY_BINDING_CONFLICT);
+        if (!resourceId.equals(row.get("id").toString()) || !unityReady(row)) throw ServiceException.of(UNITY_BINDING_UNAVAILABLE);
+        return row;
+    }
+
+    /** 最终指针提交持有资源行锁时再次核对绑定及目录；版本竞争仍以期望修订裁决。 */
+    void verifyUnityCommit(ArtResourceAccess.Actor actor, Map<String,Object> resource, JsonNode state, String type) {
+        requireUnityOperationPermission(type);
+        String scope = access.unityModelScope(actor);
+        if (!scope.equals(resource.get("resource_scope")) || !owner(actor, scope).equals(resource.get("tenant_id"))) {
+            throw ServiceException.of(SCOPE_CHANGE_FORBIDDEN);
+        }
+        var binding = new UnityBinding(projectKey(state), unityNumber(state), prefabGuid(state));
+        if (!"UNITY_EDITOR".equals(resource.get("upload_source"))
+                || !binding.project().equals(resource.get("unity_project_key"))
+                || !(resource.get("unity_resource_id") instanceof Number local) || binding.number() != local.longValue()
+                || !binding.guid().equals(resource.get("unity_prefab_guid"))) {
+            throw ServiceException.of(UNITY_BINDING_CONFLICT);
+        }
+        if ("REPLACE".equals(type)) requireUnityReplacement(actor, binding, resource.get("id").toString());
+    }
+
     public Map<String,Object> operation(String operation) {
         var actor=access.actor(); var rows=operationRows(operation,actor);
         if(rows.isEmpty()) throw ServiceException.of(NOT_VISIBLE);
@@ -255,17 +451,37 @@ public class ArtResourceService {
         // 参数绑定防止操作编号成为SQL；返回内容只经操作者和范围复核后投影。
         return jdbc.queryForList("SELECT id,resource_id,operation_type,resource_scope,tenant_id,operator_id,request_hash,expected_revision,committed_revision,status,expires_at,error_code,candidate_descriptor FROM wx_3d_resource_operation WHERE id=? AND operator_id=? AND "+VISIBLE,operation,actor.user(),Long.toString(actor.tenant()));
     }
-    private Map<String,Object> replayMode(Map<String,Object> row,ArtResourceAccess.Actor actor,String hash,boolean modelImport) {
-        var result=replay(row,actor,hash);
-        Object stored=row.get("candidate_descriptor");boolean marked=false;
-        if(stored!=null) try {
-            String text=stored instanceof java.sql.Clob c?c.getSubString(1,Math.toIntExact(c.length())):
-                stored instanceof byte[] bytes?new String(bytes,StandardCharsets.UTF_8):stored.toString();
-            marked=json.readTree(text).path("modelImport").asBoolean(false);
-        }catch(Exception ex){throw ServiceException.of(INVALID_CLOSURE);}
-        if(marked!=modelImport) throw ServiceException.of(IDEMPOTENCY_CONFLICT);
+    private Map<String,Object> replayMode(Map<String,Object> row, ArtResourceAccess.Actor actor, String hash,
+                                          boolean modelImport, UnityBinding binding) {
+        var result = replay(row, actor, hash);
+        Object stored = row.get("candidate_descriptor");
+        var descriptor = operationDescriptor(stored);
+        boolean unity = descriptor.has("unityProjectKey");
+        if (descriptor.path("modelImport").asBoolean(false) != modelImport || unity != (binding != null))
+            throw ServiceException.of(IDEMPOTENCY_CONFLICT);
+        if (unity && "EXPIRED".equals(result.get("status"))) {
+            // 相同账号和载荷可原位续期。保留候选文件计划、校验租约及资源编号，避免重复分配。
+            String operation = (String) result.get("operationId");
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            jdbc.update("""
+                    UPDATE wx_3d_resource_operation SET expires_at=?
+                    WHERE id=? AND operator_id=? AND status IN ('UPLOADING','FAILED','VERIFYING') AND expires_at<=?
+                    """, Timestamp.valueOf(now.plusHours(1)), operation, actor.user(), Timestamp.valueOf(now));
+            return view(operationRows(operation, actor).get(0));
+        }
         return result;
     }
+    private JsonNode operationDescriptor(Object stored) {
+        if (stored == null) return json.missingNode();
+        try {
+            String value = stored instanceof java.sql.Clob c ? c.getSubString(1, Math.toIntExact(c.length()))
+                    : stored instanceof byte[] bytes ? new String(bytes, StandardCharsets.UTF_8) : stored.toString();
+            return json.readTree(value);
+        } catch (Exception ex) {
+            throw ServiceException.of(INVALID_CLOSURE);
+        }
+    }
+
     private void authorize(Map<String,Object> row,ArtResourceAccess.Actor actor) {
         if(((Number)row.get("operator_id")).longValue()!=actor.user()) throw ServiceException.of(NOT_VISIBLE);
         access.maintain(actor,(String)row.get("resource_scope"),(String)row.get("tenant_id"));
@@ -279,11 +495,16 @@ public class ArtResourceService {
         var out=new LinkedHashMap<String,Object>();
         for(String key:List.of("id","resource_id","operation_type","status","expected_revision"))
             out.put(key.equals("id")?"operationId":camel(key),String.valueOf(row.get(key)));
+        // 旧操作响应保持原有字段合同。只在新工作台操作返回登记所需的认证范围。
+        boolean unity = operationDescriptor(row.get("candidate_descriptor")).has("unityProjectKey");
+        if (unity) out.put("resourceScope", row.get("resource_scope"));
         if(row.get("committed_revision")!=null)out.put("committedRevision",row.get("committed_revision").toString());
         Object stored=row.get("expires_at");
         LocalDateTime expiry=stored instanceof Timestamp stamp?stamp.toLocalDateTime():(LocalDateTime)stored;
         out.put("expiresAt",expiry.toInstant(ZoneOffset.UTC).toString());
-        if("UPLOADING".equals(row.get("status")) && expiry.isBefore(LocalDateTime.now(ZoneOffset.UTC))) out.put("status","EXPIRED");
+        Object status = row.get("status");
+        if (("UPLOADING".equals(status) || unity && Set.of("FAILED", "VERIFYING").contains(status))
+                && !expiry.isAfter(LocalDateTime.now(ZoneOffset.UTC))) out.put("status", "EXPIRED");
         if(row.get("error_code")!=null)out.put("errorCode",row.get("error_code"));
         return out;
     }

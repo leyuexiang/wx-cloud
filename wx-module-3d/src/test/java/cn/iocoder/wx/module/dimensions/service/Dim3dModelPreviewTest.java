@@ -33,6 +33,9 @@ class Dim3dModelPreviewTest {
                 + "create_by BIGINT,price INT,status VARCHAR(16),del_flag CHAR DEFAULT '0')");
         jdbc.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,resource_name VARCHAR(150),asset_name VARCHAR(150),tenant_id VARCHAR(20),resource_type VARCHAR(20),"
                 + "resource_relative_path VARCHAR(255),resource_scope VARCHAR(20),del_flag CHAR DEFAULT '0')");
+        jdbc.execute("ALTER TABLE wx_3d_resource ADD upload_source VARCHAR(20)");
+        jdbc.execute("ALTER TABLE wx_3d_resource ADD content_format VARCHAR(32)");
+        jdbc.execute("ALTER TABLE wx_3d_resource ADD current_revision BIGINT");
         jdbc.update("INSERT INTO wx_3d_model(id,model_file_id,model_name,tenant_id,resource_belong,data_user_id,price)"
                 + " VALUES(1,101,'历史模型','41','MINE',7001,12345)");
         jdbc.update("INSERT INTO wx_3d_resource(id,tenant_id,resource_type,resource_relative_path)"
@@ -51,7 +54,8 @@ class Dim3dModelPreviewTest {
 
     @Test
     void metadataDetailDoesNotReadOrSignPreviewFiles() {
-        jdbc.execute("DROP TABLE wx_3d_resource");
+        // 移除行后目录详情仍可显示，并且不会因文件缺失调用对象存储签发。
+        jdbc.update("DELETE FROM wx_3d_resource");
         Dim3dModel result = service.getModel(1L);
         assertNull(result.getResourceRelativePath());
         assertEquals(101L, result.getModelFileId());

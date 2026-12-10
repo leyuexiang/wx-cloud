@@ -14,7 +14,10 @@ public record Dim3dModelResponse(
         String id, String modelName, String modelDesc, String category, String resourceBelong,
         String isPaid, String priceYuan, String coverImageId, String modelFileId, String status,
         String createBy, String createByName, String createTime,
-        String updateBy, String updateByName, String updateTime) {
+        String updateBy, String updateByName, String updateTime,
+        @JsonInclude(JsonInclude.Include.NON_NULL) String uploadSource,
+        @JsonInclude(JsonInclude.Include.NON_NULL) String contentFormat,
+        @JsonInclude(JsonInclude.Include.NON_NULL) String revision) {
 
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -26,8 +29,12 @@ public record Dim3dModelResponse(
                 model.getCategory(), model.getResourceBelong(), model.getIsPaid(),
                 price == null ? null : price.toPlainString(), identifier(model.getCoverImageId()),
                 identifier(fileId), model.getStatus(), identifier(model.getCreateBy()), creatorName,
-                time(model.getCreateTime()), identifier(model.getUpdateBy()), updaterName, time(model.getUpdateTime()));
+                time(model.getCreateTime()), identifier(model.getUpdateBy()), updaterName, time(model.getUpdateTime()),
+                Dim3dModel.publicUploadSource(model.getUploadSource()), model.getContentFormat(), revision(model.getRevision()));
     }
+
+    /** 修订零表示旧直连文件或未发布资源，对历史响应保留缺省字段。 */
+    private static String revision(Long value) { return value == null || value <= 0 ? null : value.toString(); }
 
     private static String identifier(Long value) { return value == null ? null : value.toString(); }
 
