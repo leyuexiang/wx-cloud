@@ -30,6 +30,10 @@ public class ArtResourceTransactionService {
     private static final String VISIBLE=" ((resource_scope='GLOBAL_SYSTEM' AND tenant_id='0') OR (resource_scope='TENANT_SHARED' AND tenant_id=?)) ";
     private static final List<String> POINTER=List.of("storage_prefix","manifest_path","manifest_sha256","content_hash","content_format","platform","app_compatibility","content_state","del_flag");
     private static final List<String> DIRECTORIES=List.of("wx_3d_model","wx_3d_icon","wx_3d_template");
+    private static final Set<String> FILE_COMMIT_FIELDS = Set.of("manifestPath", "manifestSha256", "contentHash",
+            "contentFormat", "platform", "appCompatibility");
+    private static final Set<String> REPLACEMENT_COVER_FIELDS = Set.of("manifestPath", "manifestSha256", "contentHash",
+            "contentFormat", "platform", "appCompatibility", "coverImageId");
     private <T>T tx(java.util.function.Supplier<T> work){return new TransactionTemplate(transactions).execute(status->work.get());}
 
     public Map<String,Object> uploadTargets(String operation,JsonNode body){
@@ -63,9 +67,19 @@ public class ArtResourceTransactionService {
         Map<String,Object> reserved=tx(()->{
             var op=operation(operation,actor,true);ObjectNode state=state(op);
             String type=(String)op.get("operation_type");
+             Long coverImageId = null;
             if (state.has("unityProjectKey")) resources.requireUnityOperationPermission(type);
             if(Set.of("CREATE","REPLACE").contains(type)){
-                exact(body,Set.of("manifestPath","manifestSha256","contentHash","contentFormat","platform","appCompatibility"));
+                 // 只有已绑定的工作台替换可随文件提交封面；旧正文仍可原样恢复与重放。
+                 boolean replacesCover = "REPLACE".equals(type) && state.has("unityProjectKey")
+                         && body != null && body.has("coverImageId");
+                 exact(body, replacesCover ? REPLACEMENT_COVER_FIELDS : FILE_COMMIT_FIELDS);
+                 if (replacesCover) {
+                     String cover = text(body, "coverImageId");
+                     if (!cover.matches("[1-9][0-9]{0,18}")) bad();
+                     try { coverImageId = Long.valueOf(cover); }
+                     catch (NumberFormatException invalid) { bad(); }
+                 }
                 ArtResourceManifestVerifier.requirePath(text(body,"manifestPath"));
                 if(!ArtResourceManifestVerifier.digest(text(body,"manifestSha256"))||!ArtResourceManifestVerifier.digest(text(body,"contentHash")))bad();
                 if(!"unity.assetbundle.v1".equals(text(body,"contentFormat"))||!"WebGL".equals(text(body,"platform"))||text(body,"appCompatibility").length()>128)bad();
@@ -78,7 +92,9 @@ public class ArtResourceTransactionService {
             if(!Set.of("UPLOADING","FAILED","VERIFYING").contains(op.get("status")))throw ServiceException.of(INVALID_OPERATION_STATE);
             String attempt=UUID.randomUUID().toString();state.set("commit",body.deepCopy());state.put("attempt",attempt);state.put("leaseUntil",Instant.now().plusSeconds(900).getEpochSecond());
             save(operation,state);jdbc.update("UPDATE wx_3d_resource_operation SET status='VERIFYING',error_code=NULL WHERE id=?",operation);
-            var result=new HashMap<>(op);result.put("state",state);result.put("attempt",attempt);return result;
+             var result=new HashMap<>(op);result.put("state",state);result.put("attempt",attempt);
+             if (coverImageId != null) result.put("coverImageId", coverImageId);
+             return result;
         });
         if(reserved.containsKey("replay"))return resources.operation(operation);
         try{
@@ -156,6 +172,9 @@ public class ArtResourceTransactionService {
             jdbc.update("UPDATE wx_3d_resource SET del_flag='1',current_revision=?,current_operation_id=?,update_by=? WHERE id=?",revision+1,operation,actor.user(),resource.get("id"));
             for(String table:DIRECTORIES)jdbc.update("UPDATE "+table+" SET del_flag='1',status='OFFLINE' WHERE resource_id=? AND tenant_id=?",resource.get("id"),resource.get("tenant_id"));
         }else{
+             if (reserved.get("coverImageId") instanceof Long coverImageId) {
+                 bindReplacementCover(resource, actor, coverImageId);
+             }
             writePointer(resource.get("id"),operation,actor.user(),revision+1,pointer);
             if(type.equals("RESTORE")&&pointer.get("directories") instanceof JsonNode directories)for(String table:DIRECTORIES)for(JsonNode row:directories.path(table))
                 jdbc.update("UPDATE "+table+" SET del_flag=?,status=? WHERE id=? AND resource_id=? AND tenant_id=?",row.path("del_flag").asText(),row.path("status").asText(),row.path("id").asText(),resource.get("id"),resource.get("tenant_id"));
@@ -163,6 +182,24 @@ public class ArtResourceTransactionService {
         writeReceipt(resource.get("id"),operation,revision+1,before);
         return true;
     }
+
+    /** 资源锁和期望修订已通过。按原归属锁定唯一目录，封面与模型指针、回执一起提交。 */
+    private void bindReplacementCover(Map<String, Object> resource, ArtResourceAccess.Actor actor, long coverImageId) {
+        String belong = "GLOBAL_SYSTEM".equals(resource.get("resource_scope")) ? "SYSTEM" : "MINE";
+        var directories = jdbc.queryForList("""
+                SELECT id,cover_image_id FROM wx_3d_model
+                WHERE resource_id=? AND tenant_id=? AND resource_belong=? AND del_flag='0'
+                LIMIT 2 FOR UPDATE
+                """, resource.get("id"), resource.get("tenant_id"), belong);
+        if (directories.size() != 1) throw ServiceException.of(UNITY_BINDING_UNAVAILABLE);
+        var directory = directories.get(0);
+        // 沿用模型编辑的上传者、图片格式及权限检查，仅原目录已引用的同一编号可按保留封面处理。
+        boolean retained = directory.get("cover_image_id") instanceof Number previous && previous.longValue() == coverImageId;
+        images.bindModelCover(coverImageId, actor, belong, retained);
+        jdbc.update("UPDATE wx_3d_model SET cover_image_id=?,update_by=?,update_time=CURRENT_TIMESTAMP WHERE id=?",
+                coverImageId, actor.user(), directory.get("id"));
+    }
+
     /** 由模型执行器在持有资源、操作及导入任务锁的事务中调用。 */
     boolean commitModel(Map<String,Object> resource,Map<String,Object> op,ModelImportPublication.Ready ready,
                         JsonNode directory,ArtResourceAccess.Actor actor) {

@@ -1,6 +1,7 @@
 package cn.iocoder.wx.module.dimensions.service;
 
 import cn.iocoder.wx.framework.common.exception.ServiceException;
+import cn.iocoder.wx.framework.security.core.service.SecurityFrameworkService;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.*;
 import org.junit.jupiter.api.*;
@@ -54,6 +55,84 @@ class ArtResourceTransactionTest {
     @Test void unauthorizedOperatorCannotCommit(){when(access.actor()).thenReturn(new ArtResourceAccess.Actor(20,3));assertThrows(ServiceException.class,()->tx.commit(op(),commit));verify(store,never()).freeze(anyString(),anyString(),anyList());}
     @Test void invalidTargetPlanCannotChangeBoundPlan()throws Exception{var body=json.readTree("{\"files\":[{\"path\":\"other.bundle\",\"size\":1,\"sha256\":\""+"a".repeat(64)+"\"}]}");assertThrows(ServiceException.class,()->tx.uploadTargets(op(),body));}
     @Test void receiptDatabaseFailureRollsBackPointer(){db.execute("ALTER TABLE wx_3d_resource_operation ADD CONSTRAINT fail_success CHECK(status<>'COMMITTED')");assertThrows(ServiceException.class,()->tx.commit(op(),commit));assertEquals(0L,db.queryForObject("SELECT current_revision FROM wx_3d_resource WHERE id=?",Long.class,id()));assertNull(db.queryForObject("SELECT current_operation_id FROM wx_3d_resource WHERE id=?",String.class,id()));}
+
+    // 使用内存关系数据库验证封面可见范围、目录更新与模型修订是否共同提交。
+    private String prepareUnityReplacement(long uploader) throws Exception {
+        tx.commit(op(), commit);
+        db.execute("ALTER TABLE wx_3d_resource ADD (upload_source VARCHAR(24), unity_project_key VARCHAR(64), unity_resource_id BIGINT, unity_prefab_guid VARCHAR(32))");
+        db.execute("ALTER TABLE wx_3d_model ADD (resource_belong VARCHAR(12), cover_image_id BIGINT, update_by BIGINT, update_time TIMESTAMP)");
+        db.execute("CREATE TABLE wx_infra_file(id BIGINT PRIMARY KEY, tenant_id BIGINT, uploader_id BIGINT, visibility_scope VARCHAR(20), type VARCHAR(40), size BIGINT, deleted TINYINT DEFAULT 0, update_time TIMESTAMP)");
+        String guid = "a".repeat(32);
+        db.update("UPDATE wx_3d_resource SET upload_source='UNITY_EDITOR',unity_project_key='project',unity_resource_id=7,unity_prefab_guid=? WHERE id=?", guid, id());
+        db.update("INSERT INTO wx_3d_model(id,resource_id,tenant_id,resource_belong,cover_image_id,status) VALUES(1,?,'2','MINE',30,'OFFLINE')", id());
+        db.update("INSERT INTO wx_infra_file(id,tenant_id,uploader_id,visibility_scope,type,size) VALUES(31,2,?,'PRIVATE_UPLOAD','image/png',256)", uploader);
+        var images = new Dim3dImageResourceService();
+        ReflectionTestUtils.setField(images,"jdbc",db);
+        ReflectionTestUtils.setField(tx,"images",images);
+        var security = mock(SecurityFrameworkService.class);
+        when(security.hasPermission("dim3d:model:edit")).thenReturn(true);
+        ReflectionTestUtils.setField(resources,"security",security);
+        when(access.unityModelScope(any())).thenReturn("TENANT_SHARED");
+        var replacement = resources.createUnity(json.createObjectNode()
+                .put("operationId",UUID.randomUUID().toString()).put("operationType","REPLACE")
+                .put("resourceId",id()).put("expectedRevision","1").put("unityProjectKey","project")
+                .put("unityResourceId","7").put("unityPrefabGuid",guid));
+        prepare(replacement);
+        return replacement.get("operationId").toString();
+    }
+
+    @Test void unityReplacementUpdatesCoverAndRevisionAndReplaysSameReceipt() throws Exception {
+        var replacement = prepareUnityReplacement(10);
+        var body = ((ObjectNode) commit.deepCopy()).put("coverImageId","31");
+        assertEquals("2",tx.commit(replacement,body).get("committedRevision"));
+        assertEquals("2",tx.commit(replacement,body).get("committedRevision"));
+        assertThrows(ServiceException.class, () -> tx.commit(replacement,body.deepCopy().put("coverImageId","32")));
+        assertEquals(31L,db.queryForObject("SELECT cover_image_id FROM wx_3d_model WHERE id=1",Long.class));
+        assertEquals("OFFLINE",db.queryForObject("SELECT status FROM wx_3d_model WHERE id=1",String.class));
+        assertEquals("TENANT",db.queryForObject("SELECT visibility_scope FROM wx_infra_file WHERE id=31",String.class));
+        verify(store,times(2)).freeze(anyString(),anyString(),anyList());
+    }
+
+    @Test void rejectedCoverKeepsOldRevisionAndCover() throws Exception {
+        var replacement = prepareUnityReplacement(11);
+        var body = ((ObjectNode) commit.deepCopy()).put("coverImageId","31");
+        assertEquals(403,assertThrows(ServiceException.class, () -> tx.commit(replacement,body)).getCode());
+        assertReplacementDidNotChangeCover(1L);
+    }
+
+    @Test void receiptFailureRollsBackNewCoverAndFileBinding() throws Exception {
+        var replacement = prepareUnityReplacement(10);
+        db.execute("ALTER TABLE wx_3d_resource_operation ADD CONSTRAINT fail_replacement_receipt CHECK (operation_type<>'REPLACE' OR status<>'COMMITTED')");
+        var body = ((ObjectNode) commit.deepCopy()).put("coverImageId","31");
+        assertEquals(2030001015,assertThrows(ServiceException.class, () -> tx.commit(replacement,body)).getCode());
+        assertReplacementDidNotChangeCover(1L);
+    }
+
+    @Test void lateReplacementKeepsNewerRevisionAndItsCover() throws Exception {
+        var replacement = prepareUnityReplacement(10);
+        db.update("UPDATE wx_3d_resource SET current_revision=2 WHERE id=?",id());
+        var body = ((ObjectNode) commit.deepCopy()).put("coverImageId","31");
+        assertEquals(2030001003,assertThrows(ServiceException.class, () -> tx.commit(replacement,body)).getCode());
+        assertReplacementDidNotChangeCover(2L);
+    }
+
+    @Test void legacyUnityReplacementWithoutCoverKeepsDirectoryCover() throws Exception {
+        var replacement = prepareUnityReplacement(10);
+        assertEquals("2",tx.commit(replacement,commit).get("committedRevision"));
+        assertReplacementDidNotChangeCover(2L);
+    }
+
+    @Test void ordinaryOperationCannotBindCoverThroughCommit() {
+        var body = ((ObjectNode) commit.deepCopy()).put("coverImageId","31");
+        assertEquals(400,assertThrows(ServiceException.class, () -> tx.commit(op(),body)).getCode());
+        verify(store,never()).freeze(anyString(),anyString(),anyList());
+    }
+
+    private void assertReplacementDidNotChangeCover(long revision) {
+        assertEquals(revision,db.queryForObject("SELECT current_revision FROM wx_3d_resource WHERE id=?",Long.class,id()));
+        assertEquals(30L,db.queryForObject("SELECT cover_image_id FROM wx_3d_model WHERE id=1",Long.class));
+        assertEquals("PRIVATE_UPLOAD",db.queryForObject("SELECT visibility_scope FROM wx_infra_file WHERE id=31",String.class));
+    }
 
     @Test void historicalPublicationReferencePreventsResourceDelete() throws Exception {
         tx.commit(op(), commit);

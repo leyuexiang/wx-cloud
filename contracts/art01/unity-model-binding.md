@@ -12,6 +12,10 @@
 
 超时仍保留申请号和文件计划。GET resource-operations/{operationId} 返回 EXPIRED 时，原操作者重放先前的完整 POST resource-operations/unity 正文。服务端原位续期；已提交操作只返回原回执。VERIFYING 时继续查询，已有提交载荷可在原校验租约结束后重新接管。需要再传文件时重新获取上传签名。替换发生 CONFLICT 时重新匹配并分配新操作号。CREATE 的文件一旦 COMMITTED，使用原资源编号及同一模型表单补登 POST model/add。原目录登记在资源行锁下识别同一文件与同一表单，重复请求沿用原目录。
 
+## 替换发布封面
+
+新版工作台创建替换操作时固定第三步的预览图，复用原图片上传接口取得编号并落盘。向原 `POST resource-operations/{operationId}/commit` 提交时，在文件清单摘要等既有字段之外附上 `coverImageId`（正十进制字符串）。服务端仅在通过绑定校验的 Unity 模型替换中接收该字段，并在同一事务内按原目录归属校验和绑定图片、更新封面、推进文件修订及写入回执。重复提交使用同一正文，旧操作省略该字段时保留目录原封面。新版工作台需连接支持该字段的后端，无需迁移数据库。
+
 ## 批量查找
 
 提交到 POST resources/unity-bindings/match。正文为 { unityProjectKey, items: [{ unityResourceId, unityPrefabGuid }] }，每批 1～500 项。调用者须具备 dim3d:model:edit 及其归属的资源维护权限。结果的 data.items 保持输入顺序，每项包含 unityResourceId、unityPrefabGuid、status。MATCHED 还包含 resourceId 及 currentRevision，两者均为字符串。MISSING 表示该归属与项目没有绑定；BINDING_CONFLICT 表示本地号已归属于其他预制体；UNAVAILABLE 表示目标尚无可维护的就绪目录。后三种不返回资源编号或修订。
