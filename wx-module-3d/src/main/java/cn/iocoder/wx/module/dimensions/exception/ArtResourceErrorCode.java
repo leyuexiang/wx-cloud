@@ -24,7 +24,10 @@ public enum ArtResourceErrorCode implements ErrorInfo {
     INVALID_TENANT(2030001018, "认证租户与资源归属不一致"),
     SCHEMA_NOT_READY(2030001019, "资源数据结构尚未就绪"),
     RESOURCE_REFERENCED(2030001020, "资源仍被发布历史引用，不能删除"),
-    MANAGED_STORAGE_WRITE_FORBIDDEN(2030001021, "托管资源目录必须通过受控资源流程维护");
+    MANAGED_STORAGE_WRITE_FORBIDDEN(2030001021, "托管资源目录必须通过受控资源流程维护"),
+    UNITY_BINDING_EXISTS(2030001022, "本地模型已绑定，请切换至替换或恢复原发布操作"),
+    UNITY_BINDING_CONFLICT(2030001023, "同一本地编号已绑定其他预制体，请核对预处理编号"),
+    UNITY_BINDING_UNAVAILABLE(2030001024, "该 Unity 模型暂无可维护的绑定目录");
 
     private final int code;
     private final String message;

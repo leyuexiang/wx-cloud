@@ -88,6 +88,10 @@ public class Dim3dModelWriteService {
         requireScope(actor, previous.get("resource_belong").toString());
         requireScope(actor, body.getResourceBelong());
         var file = file(body.getModelFileId());
+        Long previousFileId = fileId(previous);
+        if (!Objects.equals(previousFileId, body.getModelFileId()) && previous.get("resource_id") != null) {
+            requireFileExchangeAllowed(file(previousFileId));
+        }
         requireFile(file, body, actor, retainedFile(previous, file, body.getModelFileId()));
         if (pending(file)) {
             publish(body, id, file, actor);
@@ -99,6 +103,11 @@ public class Dim3dModelWriteService {
             var files = lockFiles(fileId(previous), body.getModelFileId());
             var current = directory(id, actor, true, false);
             requireSameBinding(previous, current);
+            // 目录换文件仍要在行锁内复核，避免网页转换覆盖刚完成绑定的 Unity 文件。
+            if (!Objects.equals(fileId(current), body.getModelFileId()) && current.get("resource_id") != null) {
+                files.stream().filter(row -> Objects.equals(row.get("id"), fileId(current)))
+                        .findFirst().ifPresent(Dim3dModelWriteService::requireFileExchangeAllowed);
+            }
             // 在目录行锁内保全省略字段，避免锁等待期间覆盖另一笔刚提交的描述或封面。
             if (!body.isModelDescSpecified()) body.setModelDesc((String) current.get("model_desc"));
             if (!body.isCoverImageSpecified()) body.setCoverImageId(number(current.get("cover_image_id")));
@@ -262,6 +271,13 @@ public class Dim3dModelWriteService {
                 .getCheckedData())) throw invalid("模型分类不存在或已停用");
     }
 
+    /** Unity 替换也写入模型目录分类；复用同一启用字典校验，不信任编辑器本地缓存。 */
+    public void validateUnityCategory(String category) {
+        if (category == null || category.isBlank() || category.length() > 32
+                || !Boolean.TRUE.equals(dictionaries.validateDictDataList("dim3d_model_category", List.of(category))
+                .getCheckedData())) throw invalid("模型分类不存在或已停用");
+    }
+
     private void bindFile(Map<String, Object> file, Dim3dModel body, ArtResourceAccess.Actor actor,
                           boolean retainedCover, Long directoryId, Map<String, Object> previous) {
         if (!managed(file)) {
@@ -299,6 +315,9 @@ public class Dim3dModelWriteService {
             if (!Set.of("READY", "PENDING").contains(Objects.toString(file.get("content_state"), ""))) {
                 throw invalid("模型文件不可用");
             }
+            if (isUnityNative(file) && !sameScope(file, body.getResourceBelong(), actor)) {
+                throw new ServiceException(403, "Unity 原生模型保留已发布归属");
+            }
             // 未发布文件仍须由原操作的上传者认领。已发布文件跨范围变更只允许沿用当前目录的绑定。
             if (!sameScope(file, body.getResourceBelong(), actor) && !pending(file) && !retained) {
                 throw new ServiceException(403, "只有当前目录关联的模型文件可以调整归属");
@@ -315,6 +334,15 @@ public class Dim3dModelWriteService {
         if (!(globalFile || Long.toString(actor.tenant()).equals(tenant) && (personalOwner || retained))) {
             throw new ServiceException(403, "无权关联此模型文件");
         }
+    }
+
+    /** 网页仍可编辑目录资料；原生模型文件通过 Unity 替换以保留稳定编号和目录关联。 */
+    static boolean isUnityNative(Map<String, Object> file) {
+        return "UNITY_EDITOR".equals(file.get("upload_source")) || "unity.assetbundle.v1".equals(file.get("content_format"));
+    }
+
+    static void requireFileExchangeAllowed(Map<String, Object> file) {
+        if (isUnityNative(file)) throw conflict("Unity 原生模型请在工作台替换资源文件");
     }
 
     private Map<String, Object> directory(Long id, ArtResourceAccess.Actor actor, boolean lock, boolean deleted) {

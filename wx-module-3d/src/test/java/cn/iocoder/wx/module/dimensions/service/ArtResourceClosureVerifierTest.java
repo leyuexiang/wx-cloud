@@ -19,14 +19,32 @@ class ArtResourceClosureVerifierTest {
         catalog=(ObjectNode)json.readTree("{\"schemaVersion\":1,\"platform\":\"WebGL\",\"resources\":[{\"key\":\"model/car\",\"kind\":\"Model\",\"packId\":\"car\",\"assetName\":\"car\",\"resourceVersion\":\"v1\",\"dependencies\":[]},{\"key\":\"texture/light\",\"kind\":\"Texture\",\"packId\":\"car\",\"assetName\":\"lightmap\",\"resourceVersion\":\"v1\",\"dependencies\":[]}]}");
         light=(ObjectNode)json.readTree("{\"schemaVersion\":1,\"rendererSchemaVersion\":1,\"ownerResourceKey\":\"model/car\",\"ownerResourceVersion\":\"v1\",\"lightingVersion\":\"l1\",\"bakeScope\":\"ResourceInternal\",\"lightmapsMode\":\"NonDirectional\",\"lightmaps\":[{\"localIndex\":0,\"colorKey\":\"texture/light\",\"directionalKey\":\"\",\"shadowMaskKey\":\"\"}],\"renderers\":[{\"rendererStableId\":\"renderer-1\",\"localLightmapIndex\":0,\"lightmapScaleOffset\":[1,1,0,0]}],\"placement\":{\"policy\":\"BakedWorld\",\"rootLocalToWorld\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],\"renderers\":[{\"rendererStableId\":\"renderer-1\",\"localToRoot\":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}]}}");
     }
-    void verify()throws Exception{
+    void verify() throws Exception { verify(null); }
+
+    void verify(JsonNode binding)throws Exception{
         when(store.readManifest("resources/frozen/","packs.json")).thenReturn(json.writeValueAsBytes(packs));when(store.readManifest("resources/frozen/","catalog.json")).thenReturn(json.writeValueAsBytes(catalog));when(store.readManifest("resources/frozen/","lighting.json")).thenReturn(json.writeValueAsBytes(light));
         Map<String,String> entry=new HashMap<>(Map.of("packagePath","car.bundle","assetName","car","nativeManifestPath","native","catalogPath","catalog.json","packManifestPath","packs.json"));if(lighting)entry.put("lightingManifestPath","lighting.json");
         // 文件声明独立于目录里的摘要，保留错误摘要用例的检测能力。
         var files=new ArrayList<ArtResourceManifestVerifier.FileSpec>();
         for (JsonNode pack : packs.get("packs")) files.add(new ArtResourceManifestVerifier.FileSpec(pack.path("file").asText(),10,"a".repeat(64)));
-        closure.verify("resources/frozen/",new ArtResourceManifestVerifier.Verified("1","a".repeat(64),"b".repeat(64),"test","MODEL",entry,files,files.size()*10L));
+        closure.verify("resources/frozen/",new ArtResourceManifestVerifier.Verified("1","a".repeat(64),"b".repeat(64),"test","MODEL",entry,files,files.size()*10L), binding);
     }
+    /** 已冻结的目录入口必须是申请的项目、编号和资产本体。旧无绑定闭包沿用原测试。 */
+    @Test void freezesOnlyTheRequestedBoundModel() throws Exception {
+        var entry = (ObjectNode) catalog.get("resources").get(0);
+        entry.put("key", "model/0").put("legacyId", "0").put("unityProjectKey", "project")
+                .put("unityPrefabGuid", "a".repeat(32));
+        var binding = json.createObjectNode().put("unityResourceId", "0").put("unityProjectKey", "project")
+                .put("unityPrefabGuid", "a".repeat(32));
+        verify(binding);
+        for (String field : List.of("key", "legacyId", "unityProjectKey", "unityPrefabGuid")) {
+            String original = entry.path(field).asText();
+            entry.put(field, "other");
+            assertThrows(ServiceException.class, () -> verify(binding));
+            entry.put(field, original);
+        }
+    }
+
     @Test void plainModelPasses()throws Exception{verify();}
     @Test void existingUnityHashPrefixAndAssetCaseAreCompatible()throws Exception{((ObjectNode)packs.get("packs").get(0)).put("sha256","sha256:"+"a".repeat(64));((ArrayNode)packs.get("packs").get(0).get("assetNames")).set(0,json.getNodeFactory().textNode("CAR"));verify();}
     @Test void realLinkedNonDirectionalLayoutPasses()throws Exception{lighting=true;verify();}

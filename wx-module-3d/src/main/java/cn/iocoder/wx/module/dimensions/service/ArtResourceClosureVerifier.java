@@ -12,7 +12,18 @@ import static cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.*;
 public class ArtResourceClosureVerifier {
     @Resource private ArtResourceObjectStore store;
     @Resource private ArtResourceManifestVerifier manifest;
-    public void verify(String prefix,ArtResourceManifestVerifier.Verified verified){
+    public void verify(String prefix, ArtResourceManifestVerifier.Verified verified) {
+        verify(prefix, verified, null, null);
+    }
+
+    /** 绑定发布从原有闭包校验已定位的入口核对构建身份，旧资源闭包不增加必填字段。 */
+    void verify(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode binding) {
+        verify(prefix, verified, binding, null);
+    }
+
+    /** 多个模型资源可映射到同一物理包对象；只有入口包改从共享前缀读取，目录及依赖清单仍按资源校验。 */
+    void verify(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode binding,
+                ArtResourcePackageService.SharedPackage sharedPackage) {
         Map<String,ArtResourceManifestVerifier.FileSpec> files=new HashMap<>();
         verified.files().forEach(file->files.put(file.path(),file));
         JsonNode packs=manifest.parse(store.readManifest(prefix,verified.entry().get("packManifestPath")));
@@ -31,7 +42,13 @@ public class ArtResourceClosureVerifier {
                 || !text(pack,"unityHash").matches("[0-9a-fA-F]{32}") || !"WebGL".equals(text(pack,"platform")))fail();
             strings(pack.get("assetNames"));
             packDependencies.put(text(pack,"packId"),strings(pack.get("dependencies")));
-            store.verifyUnityHeader(prefix,file);
+            if (sharedPackage != null && file.equals(verified.entry().get("packagePath"))) {
+                var declared = files.get(file);
+                if (declared.size() != sharedPackage.size() || !declared.sha256().equals(sharedPackage.sha256())) fail();
+                store.verifyUnityHeader(sharedPackage.prefix(),sharedPackage.objectPath());
+            } else {
+                store.verifyUnityHeader(prefix,file);
+            }
         }
         // Unity 资源目录保存的是所属包的原生传递依赖，不能按业务资源键再次建图。
         // 包依赖只解析一次，同包多个模型复用同一集合；循环与悬空仍由包图校验拒绝。
@@ -48,6 +65,10 @@ public class ArtResourceClosureVerifier {
             }
         }
         if(owner==null || !text(owner,"kind").equalsIgnoreCase(verified.kind().equals("COMPOSITION")?"Model":verified.kind()))fail();
+        // 先核对模型绑定和共享包边界，原生场景继续走独立的完整闭包校验。
+        if (binding != null) verifyUnityBinding(verified, owner, binding);
+        // 共享包的模型入口只登记预制体。原有烘焙资源合同独立保留。
+        if (sharedPackage != null && (verified.entry().containsKey("lightingManifestPath") || resources.size() != 1)) fail();
         if ("SCENE".equals(verified.kind())) {
             verifyScene(prefix, verified, owner, packIndex, resources, paths, files);
             return;
@@ -101,6 +122,19 @@ public class ArtResourceClosureVerifier {
             if (!hierarchies.add(names)) fail();
         }
     }
+
+    private static void verifyUnityBinding(ArtResourceManifestVerifier.Verified verified, JsonNode owner, JsonNode binding) {
+        String localId = text(binding, "unityResourceId");
+        JsonNode modelData=binding.get("modelData");
+        if (!"MODEL".equals(verified.kind()) || !("model/" + localId).equals(text(owner, "key"))
+                || !localId.equals(text(owner, "legacyId"))
+                || !text(binding, "unityProjectKey").equals(text(owner, "unityProjectKey"))
+                || !text(binding, "unityPrefabGuid").equalsIgnoreCase(text(owner, "unityPrefabGuid"))
+                || modelData!=null&&!text(modelData,"assetName").equals(text(owner,"assetName"))) {
+            throw ServiceException.of(UNITY_BINDING_CONFLICT);
+        }
+    }
+
     private static void lighting(JsonNode light,JsonNode owner,Map<String,JsonNode> resources){
         version(light);
         if(integer(light.get("rendererSchemaVersion"))!=1 || !text(light,"ownerResourceKey").equals(text(owner,"key"))

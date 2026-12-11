@@ -83,20 +83,30 @@ public class ScenePublicationFileService {
         JsonNode snapshot = binding(row, grant.tenant());
         String prefix = snapshot.path("storage_prefix").asText(), manifest = snapshot.path("manifest_path").asText();
         var files = resources.verifiedSnapshotFiles(snapshot, row.get("resource_id").toString(), row.get("content_hash").toString(), prefix, manifest);
-        ArtSharedArtifactStore.Location sharedLocation = null;
+        // 两类共享存储均按冻结清单授权，签名映射到该修订实际引用的对象路径。
+        String objectPath = path;
         if (!path.equals(manifest)) {
             var member = files.stream().filter(file -> file.path().equals(path)).findFirst()
                     .orElseThrow(() -> new ServiceException(404, "文件不属于发布资源清单"));
-            if (ArtResourceBindingManifest.FORMAT.equals(snapshot.path("content_format").asText())) {
+            if (ArtResourceBindingManifest.isSharedFormat(snapshot.path("content_format").asText())) {
                 String domain = shared.revisionDomain(row.get("resource_id").toString(), row.get("resource_revision").toString(),
                         row.get("resource_scope").toString(), row.get("resource_tenant_id").toString(), snapshot);
-                sharedLocation = shared.location(domain, member);
-            } else store.verifyAvailable(prefix, member);
+                var location = shared.location(domain, member);
+                prefix = location.prefix();
+                objectPath = location.path();
+            } else {
+                var sharedPackage = resources.sharedPackageForPath(snapshot, path, files);
+                if (sharedPackage != null) {
+                    prefix = sharedPackage.prefix();
+                    objectPath = sharedPackage.objectPath();
+                    member = new ArtResourceManifestVerifier.FileSpec(objectPath, member.size(), member.sha256());
+                }
+                store.verifyAvailable(prefix, member);
+            }
         }
         var current = tickets.authorizeResources(token);
         if (!current.equals(grant)) throw new ServiceException(401, "访问票据已失效");
-        var signed = sharedLocation == null ? signer.signUntil(prefix, path, current.expiresAt()) :
-                signer.signUntil(sharedLocation.prefix(), sharedLocation.path(), current.expiresAt());
+        var signed = signer.signUntil(prefix, objectPath, current.expiresAt());
         return Map.of("fileUrl", signed.get("manifestUrl"), "downloadExpiresAt", signed.get("downloadExpiresAt"));
     }
 

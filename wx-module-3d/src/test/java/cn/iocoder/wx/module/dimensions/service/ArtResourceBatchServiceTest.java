@@ -44,6 +44,8 @@ class ArtResourceBatchServiceTest {
         db = new JdbcTemplate(data); manager = new DataSourceTransactionManager(data);
         db.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,resource_name VARCHAR(150),resource_type VARCHAR(20),asset_name VARCHAR(150),resource_relative_path VARCHAR(255),resource_scope VARCHAR(20),tenant_id VARCHAR(20),content_state VARCHAR(16),current_revision BIGINT DEFAULT 0,current_operation_id VARCHAR(36),content_hash VARCHAR(64),manifest_sha256 VARCHAR(64),storage_prefix VARCHAR(512),manifest_path VARCHAR(512),platform VARCHAR(20),content_format VARCHAR(32),app_compatibility VARCHAR(128),create_by BIGINT,update_by BIGINT,del_flag CHAR DEFAULT '0')");
         db.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,operation_type VARCHAR(16) CHECK(operation_type IN ('CREATE','REPLACE','DELETE','RESTORE')),resource_scope VARCHAR(20),tenant_id VARCHAR(20),operator_id BIGINT,request_hash VARCHAR(64),expected_revision BIGINT,committed_revision BIGINT,status VARCHAR(16) DEFAULT 'UPLOADING',storage_prefix VARCHAR(512),candidate_descriptor CLOB,before_snapshot CLOB,after_snapshot CLOB,expires_at TIMESTAMP,error_code VARCHAR(64))");
+        // 对齐单模型共享包新增列，批量资源恢复时必须继续保留空引用。
+        db.execute("ALTER TABLE wx_3d_resource ADD (shared_package_id VARCHAR(36),shared_package_path VARCHAR(512))");
         db.execute("CREATE UNIQUE INDEX operation_resource ON wx_3d_resource_operation(id,resource_id)");
         db.execute("ALTER TABLE wx_3d_resource ADD CONSTRAINT ck_dim3d_resource_ready CHECK(content_state<>'READY' OR platform='WebGL')");
         db.execute("ALTER TABLE wx_3d_resource ADD CONSTRAINT current_operation_resource FOREIGN KEY(current_operation_id,id) REFERENCES wx_3d_resource_operation(id,resource_id)");
@@ -207,6 +209,8 @@ class ArtResourceBatchServiceTest {
         change.put("operationId", UUID.randomUUID().toString()).put("operationType", "RESTORE").put("expectedRevision", "2").put("snapshotOperationId", snapshot);
         var restore = resources.create(change); tx.commit(restore.get("operationId").toString(), json.createObjectNode());
         var current = resources.current(id, ArtResourceBindingManifest.FORMAT); assertEquals("3", current.get("currentRevision"));
+        var restored = db.queryForMap("SELECT shared_package_id,shared_package_path FROM wx_3d_resource WHERE id=?", id);
+        assertNull(restored.get("shared_package_id")); assertNull(restored.get("shared_package_path"));
         resources.file(id, "3", current.get("contentHash").toString(), "models/together.ab");
         assertEquals(6, count("wx_3d_art_object")); assertEquals(3, count("wx_3d_model")); assertEquals(4, count("wx_3d_art_binding"));
     }

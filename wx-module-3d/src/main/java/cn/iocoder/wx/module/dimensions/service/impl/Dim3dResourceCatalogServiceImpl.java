@@ -42,6 +42,15 @@ public class Dim3dResourceCatalogServiceImpl implements Dim3dResourceCatalogServ
     private static final String PLATFORM_MODEL_VISIBLE = MODEL_VISIBLE.formatted("");
     private static final String TENANT_MODEL_VISIBLE = MODEL_VISIBLE.formatted(" AND status='ONLINE'");
     private static final BeanPropertyRowMapper<Dim3dModel> MODEL_ROW = new BeanPropertyRowMapper<>(Dim3dModel.class);
+    /** 文件字段使用独立别名，详情与分页均保留原目录筛选、排序和无关联历史行。 */
+    private static final String MODEL_SELECT = """
+            SELECT wx_3d_model.*, file.upload_source, file.content_format, file.current_revision AS revision
+            FROM wx_3d_model LEFT JOIN (
+                SELECT id AS file_id,tenant_id AS file_owner,upload_source,content_format,current_revision
+                FROM wx_3d_resource WHERE resource_type='MODEL' AND del_flag='0'
+            ) file ON file.file_id=COALESCE(wx_3d_model.resource_id,wx_3d_model.model_file_id)
+                AND file.file_owner=wx_3d_model.tenant_id
+            """;
     /** 请求值只映射为固定数据库列，不能把外部排序文本直接拼入查询。 */
     private static final Map<String, String> MODEL_SORT_COLUMNS = Map.of(
             "id", "id", "modelName", "model_name", "category", "category", "resourceBelong", "resource_belong",
@@ -87,13 +96,28 @@ public class Dim3dResourceCatalogServiceImpl implements Dim3dResourceCatalogServ
         result.put("resourceType", file.row().get("resource_type"));
         result.put("assetName", file.row().get("asset_name"));
         result.put("resourceRelativePath", relativePath);
+        putModelFileMetadata(result, file.row());
         return result;
     }
 
     @Override public Map<String, Object> getModelFileAccess(Long id) {
         var file = modelFile(id);
-        return file.managed() ? Map.of("id", id.toString(), "accessMode", "MANAGED")
-                : Map.of("id", id.toString(), "accessMode", "LEGACY", "resourceRelativePath", legacyPath(file.row()));
+        var result = new java.util.LinkedHashMap<String, Object>();
+        result.put("id", id.toString());
+        result.put("accessMode", file.managed() ? "MANAGED" : "LEGACY");
+        if (!file.managed()) result.put("resourceRelativePath", legacyPath(file.row()));
+        putModelFileMetadata(result, file.row());
+        return result;
+    }
+
+    /** 只投影已授权文件行的可信来源、实际内容格式和字符串修订；旧直连数据可省略。 */
+    private static void putModelFileMetadata(Map<String, Object> result, Map<String, Object> row) {
+        String source = Dim3dModel.publicUploadSource(row.get("upload_source"));
+        if (source != null) result.put("uploadSource", source);
+        if (row.get("content_format") instanceof String format) result.put("contentFormat", format);
+        if (row.get("current_revision") instanceof Number revision && revision.longValue() > 0) {
+            result.put("revision", revision.toString());
+        }
     }
 
     private record ModelFile(Map<String, Object> row, boolean managed) { }
@@ -107,7 +131,7 @@ public class Dim3dResourceCatalogServiceImpl implements Dim3dResourceCatalogServ
         if (rows.isEmpty()) throw ServiceException.of(ErrorCodeConstants.DATA_NOT_EXIST);
         var model = rows.get(0);
         var resources = jdbc.queryForList("SELECT resource_name,resource_type,asset_name,resource_relative_path,"
-                + "resource_scope,tenant_id FROM wx_3d_resource"
+                + "resource_scope,tenant_id,upload_source,content_format,current_revision FROM wx_3d_resource"
                 + " WHERE id=? AND del_flag='0'", id);
         if (resources.size() != 1 || !"MODEL".equals(resources.get(0).get("resource_type"))
                 || !Objects.equals(model.getTenantId(), resources.get(0).get("tenant_id"))) {
@@ -128,7 +152,7 @@ public class Dim3dResourceCatalogServiceImpl implements Dim3dResourceCatalogServ
     /** 详情与分页应用同一归属及上线规则，按编号读取也不能跨越可见范围。 */
     private Dim3dModel findModel(Long id) {
         var actor = access.actor();
-        List<Dim3dModel> rows = jdbc.query("SELECT * FROM wx_3d_model WHERE id=? AND " + modelVisibility(actor),
+        List<Dim3dModel> rows = jdbc.query(MODEL_SELECT + " WHERE id=? AND " + modelVisibility(actor),
                 MODEL_ROW, id, Long.toString(actor.tenant()), actor.user());
         if (rows.isEmpty()) throw ServiceException.of(ErrorCodeConstants.DATA_NOT_EXIST);
         return rows.get(0);
@@ -151,7 +175,7 @@ public class Dim3dResourceCatalogServiceImpl implements Dim3dResourceCatalogServ
         // 显式筛选已限定上线或个人目录时，归属条件已足够，无需再查运营角色或重复追加状态条件。
         String visibility = "ONLINE".equals(status) || "MINE".equals(belong)
                 ? PLATFORM_MODEL_VISIBLE : modelVisibility(actor);
-        StringBuilder where = new StringBuilder(" FROM wx_3d_model WHERE ").append(visibility);
+        StringBuilder where = new StringBuilder(" WHERE ").append(visibility);
         List<Object> args = new ArrayList<>();
         args.add(Long.toString(actor.tenant()));
         args.add(actor.user());
@@ -160,10 +184,10 @@ public class Dim3dResourceCatalogServiceImpl implements Dim3dResourceCatalogServ
         if (StringUtils.hasText(status)) { where.append(" AND status=?"); args.add(status); }
         if (StringUtils.hasText(paid)) { where.append(" AND is_paid=?"); args.add(paid); }
         if (StringUtils.hasText(category)) { where.append(" AND category=?"); args.add(category); }
-        Long total = jdbc.queryForObject("SELECT COUNT(*)" + where, Long.class, args.toArray());
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_model" + where, Long.class, args.toArray());
         args.add(pageSize(size));
         args.add(((long) pageNum(num) - 1) * pageSize(size));
-        List<Dim3dModel> rows = jdbc.query("SELECT *" + where + order + " LIMIT ? OFFSET ?", MODEL_ROW, args.toArray());
+        List<Dim3dModel> rows = jdbc.query(MODEL_SELECT + where + order + " LIMIT ? OFFSET ?", MODEL_ROW, args.toArray());
         return new PageResult<>(rows, total == null ? 0 : total);
     }
 

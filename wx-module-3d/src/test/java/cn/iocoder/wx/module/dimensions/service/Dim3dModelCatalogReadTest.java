@@ -40,6 +40,10 @@ class Dim3dModelCatalogReadTest {
                 + "(7,'未知所有者','TREE','MINE','41',NULL,NULL,'ONLINE','FREE','0'),"
                 + "(8,'非公共租户','TREE','SYSTEM','42',9001,9001,'ONLINE','FREE','0'),"
                 + "(9,'下线系统模型','TREE','SYSTEM','0',9001,9001,'OFFLINE','FREE','0')");
+        jdbc.execute("ALTER TABLE wx_3d_model ADD resource_id BIGINT");
+        jdbc.execute("ALTER TABLE wx_3d_model ADD model_file_id BIGINT");
+        jdbc.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,tenant_id VARCHAR(20),resource_type VARCHAR(20),"
+                + "del_flag CHAR DEFAULT '0',upload_source VARCHAR(20),content_format VARCHAR(32),current_revision BIGINT)");
         access = mock(ArtResourceAccess.class);
         when(access.actor()).thenReturn(new ArtResourceAccess.Actor(7001, 41));
         service = new Dim3dResourceCatalogServiceImpl();
@@ -57,6 +61,20 @@ class Dim3dModelCatalogReadTest {
         var result = service.getModelPage(null, null, null, null, null, 1, 20);
         assertEquals(3, result.getTotal());
         assertEquals(List.of(6L, 2L, 1L), result.getList().stream().map(Dim3dModel::getId).toList());
+    }
+
+    /** 目录读取公开可信文件元信息，同时不会把不符合归属的文件字段拼入响应。 */
+    @Test
+    void modelMetadataUsesCurrentVisibleFile() {
+        jdbc.update("UPDATE wx_3d_model SET resource_id=101 WHERE id=2");
+        jdbc.update("INSERT INTO wx_3d_resource VALUES(101,'41','MODEL','0','WEB_UPLOAD','model.glb.v1',3)");
+        var model = service.getModel(2L);
+        var response = cn.iocoder.wx.module.dimensions.domain.vo.Dim3dModelResponse.from(model, null, null);
+        assertEquals("WEB", response.uploadSource());
+        assertEquals("model.glb.v1", response.contentFormat());
+        assertEquals("3", response.revision());
+        jdbc.update("UPDATE wx_3d_resource SET tenant_id='42' WHERE id=101");
+        assertNull(service.getModel(2L).getUploadSource());
     }
 
     @Test
