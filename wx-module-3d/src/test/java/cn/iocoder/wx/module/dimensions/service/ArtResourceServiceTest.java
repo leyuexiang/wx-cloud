@@ -38,7 +38,9 @@ class ArtResourceServiceTest {
         // 绑定回归聚焦模型操作；共享包本身的登记和归属由包服务测试独立验证。
         ReflectionTestUtils.setField(service, "packages", mock(ArtResourcePackageService.class));
         ReflectionTestUtils.setField(service, "modelWriter", mock(Dim3dModelWriteService.class));
-        db.execute("CREATE UNIQUE INDEX test_unity_binding ON wx_3d_resource(resource_scope,tenant_id,unity_project_key,unity_resource_id)");
+        // 内存库按同一生成表达式和有效编号唯一约束验证查询、跨租户隔离及并发新建。
+        db.execute("ALTER TABLE wx_3d_resource ADD unity_active_resource_id BIGINT GENERATED ALWAYS AS (CASE WHEN del_flag='0' THEN unity_resource_id ELSE NULL END)");
+        db.execute("CREATE UNIQUE INDEX test_unity_binding ON wx_3d_resource(resource_scope,tenant_id,unity_project_key,unity_active_resource_id)");
         db.execute("CREATE TABLE wx_3d_model(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),resource_belong VARCHAR(16),data_user_id BIGINT,create_by BIGINT,del_flag CHAR DEFAULT '0')");
         db.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,operation_type VARCHAR(16),resource_scope VARCHAR(20),tenant_id VARCHAR(20),operator_id BIGINT,request_hash VARCHAR(64),expected_revision BIGINT,committed_revision BIGINT,status VARCHAR(16) DEFAULT 'UPLOADING',storage_prefix VARCHAR(512),candidate_descriptor VARCHAR(4096),after_snapshot CLOB,expires_at TIMESTAMP,error_code VARCHAR(64))");
         for(long id:List.of(11L,21L,31L,41L,51L))db.update("INSERT INTO wx_3d_resource(id,resource_name,resource_type,resource_scope,tenant_id,content_state,current_revision,content_hash,manifest_sha256,storage_prefix,manifest_path,content_format,platform,app_compatibility,del_flag) VALUES(?,'汽车','MODEL',?,?,?,1,?,?,'resources/a/','manifest.json','unity.assetbundle.v1','WebGL','test',?)",id,id==11?"GLOBAL_SYSTEM":id==41?null:"TENANT_SHARED",id==11?"0":id==31?"3":"2",id==41?"LEGACY":"READY","a".repeat(64),"b".repeat(64),id==51?"1":"0");

@@ -31,8 +31,13 @@ class ArtResourceTransactionTest {
         db.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,operation_type VARCHAR(16),resource_scope VARCHAR(20),tenant_id VARCHAR(20),operator_id BIGINT,request_hash VARCHAR(64),expected_revision BIGINT,committed_revision BIGINT,status VARCHAR(16) DEFAULT 'UPLOADING',storage_prefix VARCHAR(512),candidate_descriptor CLOB,before_snapshot CLOB,after_snapshot CLOB,expires_at TIMESTAMP,error_code VARCHAR(64))");
         // 对齐生产增量，普通网页操作应维持空包引用，工作台替换在同一事务填写两列。
         db.execute("ALTER TABLE wx_3d_resource ADD (shared_package_id VARCHAR(36), shared_package_path VARCHAR(512))");
+        // 模拟生产有效绑定索引，由数据库在删除和恢复时同步释放或占用编号。
+        db.execute("ALTER TABLE wx_3d_resource ADD (upload_source VARCHAR(24), unity_project_key VARCHAR(64), unity_resource_id BIGINT, unity_prefab_guid VARCHAR(32))");
+        db.execute("ALTER TABLE wx_3d_resource ADD unity_active_resource_id BIGINT GENERATED ALWAYS AS (CASE WHEN del_flag='0' THEN unity_resource_id ELSE NULL END)");
+        db.execute("CREATE UNIQUE INDEX test_unity_binding ON wx_3d_resource(resource_scope,tenant_id,unity_project_key,unity_active_resource_id)");
         db.execute("CREATE TABLE wx_3d_scene_publication_resource(id BIGINT PRIMARY KEY,resource_id BIGINT,resource_revision BIGINT)");
         for(String table:List.of("wx_3d_model","wx_3d_icon","wx_3d_template"))db.execute("CREATE TABLE "+table+"(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),del_flag CHAR DEFAULT '0',status VARCHAR(16) DEFAULT 'ONLINE')");
+        db.execute("ALTER TABLE wx_3d_model ADD resource_belong VARCHAR(12)");
         access=mock(ArtResourceAccess.class);when(access.actor()).thenReturn(new ArtResourceAccess.Actor(10,2));store=mock(ArtResourceObjectStore.class);closure=mock(ArtResourceClosureVerifier.class);
         resources=new ArtResourceService();tx=new ArtResourceTransactionService();
         for(Object service:List.of(resources,tx)){ReflectionTestUtils.setField(service,"jdbc",db);ReflectionTestUtils.setField(service,"access",access);ReflectionTestUtils.setField(service,"json",json);ReflectionTestUtils.setField(service,"transactions",manager);}
@@ -182,8 +187,7 @@ class ArtResourceTransactionTest {
     // 使用内存关系数据库验证封面可见范围、目录更新与模型修订是否共同提交。
     private String prepareUnityReplacement(long uploader) throws Exception {
         tx.commit(op(), commit);
-        db.execute("ALTER TABLE wx_3d_resource ADD (upload_source VARCHAR(24), unity_project_key VARCHAR(64), unity_resource_id BIGINT, unity_prefab_guid VARCHAR(32))");
-        db.execute("ALTER TABLE wx_3d_model ADD (resource_belong VARCHAR(12), cover_image_id BIGINT, update_by BIGINT, update_time TIMESTAMP, model_name VARCHAR(50), category VARCHAR(32))");
+        db.execute("ALTER TABLE wx_3d_model ADD (cover_image_id BIGINT, update_by BIGINT, update_time TIMESTAMP, model_name VARCHAR(50), category VARCHAR(32))");
         db.execute("CREATE TABLE wx_infra_file(id BIGINT PRIMARY KEY, tenant_id BIGINT, uploader_id BIGINT, visibility_scope VARCHAR(20), type VARCHAR(40), size BIGINT, deleted TINYINT DEFAULT 0, update_time TIMESTAMP)");
         String guid = "a".repeat(32);
         db.update("UPDATE wx_3d_resource SET upload_source='UNITY_EDITOR',unity_project_key='project',unity_resource_id=7,unity_prefab_guid=? WHERE id=?", guid, id());
@@ -196,12 +200,7 @@ class ArtResourceTransactionTest {
         when(security.hasPermission("dim3d:model:edit")).thenReturn(true);
         ReflectionTestUtils.setField(resources,"security",security);
         ReflectionTestUtils.setField(resources,"modelWriter",mock(Dim3dModelWriteService.class));
-        var packages = mock(ArtResourcePackageService.class);
-        when(packages.requireReady(SHARED_ID, "TENANT_SHARED", "2", "project")).thenReturn(
-                new ArtResourcePackageService.SharedPackage(SHARED_ID, "TENANT_SHARED", "2", "project", "WebGL",
-                        "test", "a".repeat(64), 1, "resources/shared-packages/TENANT_SHARED/2/" + SHARED_ID + "/", "package.ab", "READY"));
-        ReflectionTestUtils.setField(resources,"packages",packages);
-        ReflectionTestUtils.setField(tx,"packages",packages);
+        configureReadyUnityPackage();
         when(access.unityModelScope(any())).thenReturn("TENANT_SHARED");
         var body = json.createObjectNode()
                 .put("operationId",UUID.randomUUID().toString()).put("operationType","REPLACE")
@@ -286,5 +285,102 @@ class ArtResourceTransactionTest {
         assertEquals("COMMITTED", tx.commit(deletion.get("operationId").toString(), json.createObjectNode()).get("status"));
         assertEquals("1", db.queryForObject("SELECT del_flag FROM wx_3d_resource WHERE id=?", String.class, id()));
         assertEquals(2L, db.queryForObject("SELECT current_revision FROM wx_3d_resource WHERE id=?", Long.class, id()));
+    }
+
+    /** 网页删除提交后，已失败的新建申请可按原操作号重新申请同一本地编号。 */
+    @Test void deletedUnityModelReleasesBindingForRejectedCreateRetry() throws Exception {
+        var create = publishBoundUnityFixture();
+        assertEquals(2030001022, assertThrows(ServiceException.class, () -> resources.createUnity(create)).getCode());
+
+        var deletion = deleteBoundFixture();
+        assertEquals("MISSING", matchBoundFixture(create).path("status").asText());
+        var recreated = resources.createUnity(create);
+        assertNotEquals(id(), recreated.get("resourceId"));
+        assertEquals(recreated.get("resourceId"), resources.createUnity(create).get("resourceId"));
+        assertEquals("UNAVAILABLE", matchBoundFixture(create).path("status").asText());
+        prepare(recreated, true);
+        assertEquals("COMMITTED", tx.commit(create.path("operationId").asText(), commit).get("status"));
+        db.update("INSERT INTO wx_3d_model(id,resource_id,tenant_id,resource_belong) VALUES(2,?,'2','MINE')", recreated.get("resourceId"));
+        var match = matchBoundFixture(create);
+        assertEquals("MATCHED", match.path("status").asText());
+        assertEquals(recreated.get("resourceId"), match.path("resourceId").asText());
+        assertEquals(7L, db.queryForObject("SELECT unity_resource_id FROM wx_3d_resource WHERE id=?", Long.class, id()));
+        assertEquals("1", db.queryForObject("SELECT del_flag FROM wx_3d_model WHERE id=1", String.class));
+        assertEquals("COMMITTED", resources.operation(deletion).get("status"));
+    }
+
+    /** 旧资源恢复不能覆盖已占用编号的新建申请，提交失败后旧资源和目录仍为删除态。 */
+    @Test void restoreKeepsDeletedModelHiddenWhenItsBindingHasBeenReused() {
+        var create = publishBoundUnityFixture();
+        String deletion = deleteBoundFixture();
+        String restore = requestRestore(deletion);
+        var recreated = resources.createUnity(create);
+
+        assertEquals(2030001025, assertThrows(ServiceException.class, () -> tx.commit(restore, json.createObjectNode())).getCode());
+        assertEquals("FAILED", resources.operation(restore).get("status"));
+        assertEquals("1", db.queryForObject("SELECT del_flag FROM wx_3d_resource WHERE id=?", String.class, id()));
+        assertEquals("1", db.queryForObject("SELECT del_flag FROM wx_3d_model WHERE id=1", String.class));
+        assertEquals(recreated.get("resourceId"), resources.createUnity(create).get("resourceId"));
+    }
+
+    /** 没有新资源占用时，历史资源沿用原编号恢复到原目录，之后仍禁止同号新建。 */
+    @Test void restoreReclaimsUnoccupiedBinding() {
+        var create = publishBoundUnityFixture();
+        String deletion = deleteBoundFixture();
+        assertEquals("COMMITTED", tx.commit(requestRestore(deletion), json.createObjectNode()).get("status"));
+        assertEquals(id(), matchBoundFixture(create).path("resourceId").asText());
+        assertEquals(2030001022, assertThrows(ServiceException.class, () -> resources.createUnity(create)).getCode());
+    }
+
+    private ObjectNode publishBoundUnityFixture() {
+        // 旧资源先走原有发布事务，再补齐绑定与目录数据，模拟增量上线前已发布的模型。
+        tx.commit(op(), commit);
+        String guid = "a".repeat(32);
+        db.update("UPDATE wx_3d_resource SET upload_source='UNITY_EDITOR',unity_project_key='project',unity_resource_id=7,unity_prefab_guid=? WHERE id=?", guid, id());
+        db.update("INSERT INTO wx_3d_model(id,resource_id,tenant_id,resource_belong) VALUES(1,?,'2','MINE')", id());
+        var security = mock(SecurityFrameworkService.class);
+        when(security.hasPermission(anyString())).thenReturn(true);
+        ReflectionTestUtils.setField(resources,"security",security);
+        ReflectionTestUtils.setField(resources,"modelWriter",mock(Dim3dModelWriteService.class));
+        configureReadyUnityPackage();
+        when(access.unityModelScope(any())).thenReturn("TENANT_SHARED");
+        var create = json.createObjectNode().put("operationId", UUID.randomUUID().toString()).put("operationType", "CREATE")
+                .put("unityProjectKey", "project").put("unityResourceId", "7").put("unityPrefabGuid", guid)
+                .put("sharedPackageId", SHARED_ID).put("sharedPackagePath", "car.bundle");
+        create.putObject("metadata").put("resourceName", "汽车").put("resourceType", "MODEL").put("assetName", "car");
+        create.putObject("modelData").put("modelName", "汽车").put("category", "vehicle").put("assetName", "car");
+        return create;
+    }
+
+    /** 共享包的存储回读由现有包服务测试覆盖，这里固定返回已就绪的单个包。 */
+    private void configureReadyUnityPackage() {
+        var packages = mock(ArtResourcePackageService.class);
+        when(packages.requireReady(SHARED_ID, "TENANT_SHARED", "2", "project")).thenReturn(
+                new ArtResourcePackageService.SharedPackage(SHARED_ID, "TENANT_SHARED", "2", "project", "WebGL",
+                        "test", "a".repeat(64), 1, "resources/shared-packages/TENANT_SHARED/2/" + SHARED_ID + "/", "package.ab", "READY"));
+        ReflectionTestUtils.setField(resources,"packages",packages);
+        ReflectionTestUtils.setField(tx,"packages",packages);
+    }
+
+    private JsonNode matchBoundFixture(ObjectNode create) {
+        var match = json.createObjectNode().put("unityProjectKey", create.path("unityProjectKey").asText());
+        match.putArray("items").addObject().put("unityResourceId", create.path("unityResourceId").asText())
+                .put("unityPrefabGuid", create.path("unityPrefabGuid").asText());
+        return json.valueToTree(resources.matchUnity(match)).path("items").get(0);
+    }
+
+    private String deleteBoundFixture() {
+        var request = json.createObjectNode().put("operationId", UUID.randomUUID().toString())
+                .put("operationType", "DELETE").put("resourceId", id()).put("expectedRevision", "1");
+        String deletion = resources.create(request).get("operationId").toString();
+        assertEquals("COMMITTED", tx.commit(deletion, json.createObjectNode()).get("status"));
+        return deletion;
+    }
+
+    private String requestRestore(String deletion) {
+        var request = json.createObjectNode().put("operationId", UUID.randomUUID().toString())
+                .put("operationType", "RESTORE").put("resourceId", id()).put("expectedRevision", "2")
+                .put("snapshotOperationId", deletion);
+        return resources.create(request).get("operationId").toString();
     }
 }

@@ -17,7 +17,7 @@ class ArtResourceArtifactSetVerifierTest {
     ObjectNode root;Map<String,byte[]> metadata;byte[] original;
 
     @BeforeEach void load() throws Exception {
-        loadDirectory(Path.of("contracts/art01/artifact-set-fixtures/models"));
+        loadDirectory(ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/models"));
     }
     void loadDirectory(Path directory) throws Exception {
         original=Files.readAllBytes(directory.resolve("artifact-set.json"));
@@ -136,7 +136,7 @@ class ArtResourceArtifactSetVerifierTest {
             assertThrows(ServiceException.class,()->verifier.verify(bytes,(path,max)->metadata.get(path)));
     }
     @Test void sceneTechnicalNodesPassAndWrongLocatorFails() throws Exception {
-        loadDirectory(Path.of("contracts/art01/artifact-set-fixtures/scene"));
+        loadDirectory(ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/scene"));
         assertEquals(1,verify().entryCount());
         String path=root.path("entries").get(0).path("sceneNodesPath").asText();
         var nodes=(ObjectNode)json.readTree(metadata.get(path));nodes.put("scenePath","Assets/Other.unity");

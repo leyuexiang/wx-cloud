@@ -27,7 +27,9 @@ public enum ArtResourceErrorCode implements ErrorInfo {
     MANAGED_STORAGE_WRITE_FORBIDDEN(2030001021, "托管资源目录必须通过受控资源流程维护"),
     UNITY_BINDING_EXISTS(2030001022, "本地模型已绑定，请切换至替换或恢复原发布操作"),
     UNITY_BINDING_CONFLICT(2030001023, "同一本地编号已绑定其他预制体，请核对预处理编号"),
-    UNITY_BINDING_UNAVAILABLE(2030001024, "该 Unity 模型暂无可维护的绑定目录");
+    UNITY_BINDING_UNAVAILABLE(2030001024, "该 Unity 模型暂无可维护的绑定目录"),
+    // 删除后的历史资源可恢复，前提是原本地编号仍可重新占用。
+    UNITY_RESTORE_BINDING_OCCUPIED(2030001025, "本地编号已被新资源占用，无法恢复历史模型");
 
     private final int code;
     private final String message;

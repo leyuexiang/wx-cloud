@@ -4,6 +4,7 @@ import cn.iocoder.wx.framework.common.exception.ServiceException;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.*;
 import jakarta.annotation.Resource;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -254,7 +255,16 @@ public class ArtResourceTransactionService {
             ObjectNode committedState=state(op);
             if("REPLACE".equals(type)&&(committedState.has("modelData")||reserved.get("coverImageId") instanceof Long))
                 updateUnityReplacementDirectory(resource,actor,committedState.get("modelData"),reserved.get("coverImageId"));
-            writePointer(resource.get("id"),operation,actor.user(),revision+1,pointer);
+            try {
+                writePointer(resource.get("id"),operation,actor.user(),revision+1,pointer);
+            } catch (DuplicateKeyException occupied) {
+                // 从删除态恢复时，数据库重新占用原绑定。并发新建获胜则保留旧资源及目录的删除状态。
+                if (type.equals("RESTORE") && "1".equals(resource.get("del_flag"))
+                        && resource.get("unity_project_key") != null) {
+                    throw ServiceException.of(UNITY_RESTORE_BINDING_OCCUPIED);
+                }
+                throw occupied;
+            }
             if(type.equals("RESTORE")&&pointer.get("directories") instanceof JsonNode directories)for(String table:DIRECTORIES)for(JsonNode row:directories.path(table))
                 jdbc.update("UPDATE "+table+" SET del_flag=?,status=? WHERE id=? AND resource_id=? AND tenant_id=?",row.path("del_flag").asText(),row.path("status").asText(),row.path("id").asText(),resource.get("id"),resource.get("tenant_id"));
         }

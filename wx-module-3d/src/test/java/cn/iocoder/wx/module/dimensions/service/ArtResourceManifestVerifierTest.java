@@ -17,10 +17,7 @@ class ArtResourceManifestVerifierTest {
     private final ArtResourceManifestVerifier verifier = new ArtResourceManifestVerifier();
     private ObjectNode fixture;
     @BeforeEach void load() throws Exception {
-        Path directory = Path.of("").toAbsolutePath();
-        while (directory != null && !Files.exists(directory.resolve("contracts/art01/content-hash-fixture.json"))) directory = directory.getParent();
-        assertNotNull(directory, "应能定位版本化摘要合同夹具");
-        fixture = (ObjectNode) mapper.readTree(directory.resolve("contracts/art01/content-hash-fixture.json").toFile());
+        fixture = (ObjectNode) mapper.readTree(ArtContractFixtures.repositoryFile("contracts/art01/content-hash-fixture.json").toFile());
     }
     private ObjectNode manifest() { return ((ObjectNode) fixture.get("manifest")).deepCopy(); }
     private ArtResourceManifestVerifier.Verified verify(ObjectNode manifest) throws Exception {

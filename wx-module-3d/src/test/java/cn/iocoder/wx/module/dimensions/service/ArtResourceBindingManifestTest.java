@@ -18,7 +18,7 @@ class ArtResourceBindingManifestTest {
         }, ids);
     }
     @Test void siblingsHaveOwnIdentityAndSharePhysicalFiles() throws Exception {
-        var result = create(Path.of("contracts/art01/artifact-set-fixtures/models"), Map.of("model/0-0", "100", "model/0-1", "101", "model/1-0", "102"));
+        var result = create(ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/models"), Map.of("model/0-0", "100", "model/0-1", "101", "model/1-0", "102"));
         var a = result.get("model/0-0").manifest(); var b = result.get("model/0-1").manifest();
         assertNotEquals(a.contentHash(), b.contentHash()); assertEquals(a.files(), b.files());
         assertEquals(5, a.files().size()); assertFalse(a.files().stream().anyMatch(file -> file.path().equals("models/separate.ab")));
@@ -29,13 +29,13 @@ class ArtResourceBindingManifestTest {
         assertNotEquals(0, result.get("model/0-0").bytes()[0]);
     }
     @Test void sceneIncludesTechnicalNodesAndExplicitCapability() throws Exception {
-        var value = create(Path.of("contracts/art01/artifact-set-fixtures/scene"), Map.of("scene/apartment", "200")).get("scene/apartment");
+        var value = create(ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/scene"), Map.of("scene/apartment", "200")).get("scene/apartment");
         assertEquals("SCENE", value.manifest().kind());
         assertTrue(json.readTree(value.bytes()).path("requiredCapabilities").toString().contains("native-scene-v1"));
         assertTrue(value.manifest().files().stream().anyMatch(file -> file.path().equals("scene-nodes.json")));
     }
     @Test void unknownSourceAndDuplicateIdRejected() {
-        Path root = Path.of("contracts/art01/artifact-set-fixtures/models");
+        Path root = ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/models");
         assertThrows(ServiceException.class, () -> create(root, Map.of("unknown", "100")));
         assertThrows(ServiceException.class, () -> create(root, Map.of("model/0-0", "100", "model/0-1", "100")));
     }
@@ -47,7 +47,7 @@ class ArtResourceBindingManifestTest {
         assertThrows(ServiceException.class, () -> ArtResourceBindingManifest.requireSupportedEntry(artifact, model));
     }
     @Test void unknownCapabilityRejectedEvenWithRecomputedHash() throws Exception {
-        var value = create(Path.of("contracts/art01/artifact-set-fixtures/models"), Map.of("model/0-0", "100")).get("model/0-0");
+        var value = create(ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/models"), Map.of("model/0-0", "100")).get("model/0-0");
         ObjectNode root = (ObjectNode) json.readTree(value.bytes()); root.withArray("requiredCapabilities").add("future-unknown");
         root.put("contentHash", new ArtResourceArtifactSetVerifier().canonicalHash(root));
         byte[] raw = json.writeValueAsBytes(root);

@@ -33,7 +33,7 @@ class ArtResourcePublishPlanVerifierTest {
     private static final String GROUP2 = "00000000-0000-4000-8000-000000000002";
 
     @BeforeEach void load() throws Exception {
-        Path directory = Path.of("contracts/art01/artifact-set-fixtures/models");
+        Path directory = ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/models");
         artifact = new ArtResourceArtifactSetVerifier().verify(Files.readAllBytes(directory.resolve("artifact-set.json")),
                 (path, max) -> {
                     try { return Files.readAllBytes(directory.resolve(path)); }
@@ -181,7 +181,7 @@ class ArtResourcePublishPlanVerifierTest {
     }
 
     @Test void frozenCrossLanguageFixturesPass() throws Exception {
-        Path fixtures = Path.of("contracts/art01/publish-plan-fixtures");
+        Path fixtures = ArtContractFixtures.repositoryFile("contracts/art01/publish-plan-fixtures");
         var snapshot = new ArtResourcePublishPlanVerifier.Snapshot(domain, artifact.sourceNamespace(), current,
                 Map.of("MODEL", Set.of("equipment")));
         byte[] bytes = Files.readAllBytes(fixtures.resolve("create-models.json"));
@@ -246,7 +246,7 @@ class ArtResourcePublishPlanVerifierTest {
         replace(0); rejected(p -> {}, ArtResourceErrorCode.INVALID_CLOSURE);
     }
     @Test void sceneCandidateCanCreateAsIndependentResource() throws Exception {
-        Path directory = Path.of("contracts/art01/artifact-set-fixtures/scene");
+        Path directory = ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/scene");
         artifact = new ArtResourceArtifactSetVerifier().verify(Files.readAllBytes(directory.resolve("artifact-set.json")),
                 (path, max) -> { try { return Files.readAllBytes(directory.resolve(path)); } catch (Exception ex) { throw new IllegalStateException(ex); } });
         plan.put("sourceNamespace", artifact.sourceNamespace()).put("artifactHash", artifact.contentHash());

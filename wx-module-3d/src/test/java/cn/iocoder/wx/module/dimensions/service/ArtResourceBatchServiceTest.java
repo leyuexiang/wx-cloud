@@ -52,7 +52,7 @@ class ArtResourceBatchServiceTest {
         db.execute("CREATE TABLE wx_3d_model(id BIGINT PRIMARY KEY,resource_id BIGINT,model_file_id BIGINT,model_name VARCHAR(50),category VARCHAR(32),resource_belong VARCHAR(16),is_paid VARCHAR(16),status VARCHAR(16),tenant_id VARCHAR(20),data_user_id BIGINT,create_by BIGINT,update_by BIGINT,del_flag CHAR DEFAULT '0')");
         for (String table : List.of("wx_3d_icon", "wx_3d_template")) db.execute("CREATE TABLE " + table + "(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),status VARCHAR(16),del_flag CHAR DEFAULT '0')");
         db.execute("CREATE TABLE wx_3d_scene_publication_resource(id BIGINT PRIMARY KEY,resource_id BIGINT)");
-        String ddl = Files.readString(Path.of("deploy/test148/migrations/base-art01/001-base-art-publish.up.sql"));
+        String ddl = Files.readString(ArtContractFixtures.repositoryFile("deploy/test148/migrations/base-art01/001-base-art-publish.up.sql"));
         // H2 默认字符串区分大小写；只移除 MySQL 引擎和显式字符集语法，约束及 SQL 仍实际执行。
         ddl = ddl.replaceAll("(?m)^--.*$", "").replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
                 .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "")
@@ -77,9 +77,9 @@ class ArtResourceBatchServiceTest {
         return service;
     }
     void load() throws Exception {
-        Path root = Path.of("contracts/art01/artifact-set-fixtures/models");
+        Path root = ArtContractFixtures.repositoryFile("contracts/art01/artifact-set-fixtures/models");
         ObjectNode artifact = (ObjectNode) json.readTree(Files.readAllBytes(root.resolve("artifact-set.json")));
-        ObjectNode plan = (ObjectNode) json.readTree(Files.readAllBytes(Path.of("contracts/art01/publish-plan-fixtures/create-models.json")));
+        ObjectNode plan = (ObjectNode) json.readTree(Files.readAllBytes(ArtContractFixtures.repositoryFile("contracts/art01/publish-plan-fixtures/create-models.json")));
         plan.put("operationId", UUID.randomUUID().toString()); sign(plan);
         request = json.createObjectNode(); request.set("plan", plan); request.set("artifactSet", artifact);
         var metadata = request.putArray("metadata"); files = new HashMap<>();

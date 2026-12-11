@@ -362,7 +362,7 @@ public class ArtResourceService {
         return "GLOBAL_SYSTEM".equals(scope) ? "0" : Long.toString(actor.tenant());
     }
 
-    /** 单索引范围内匹配绑定，同租户和统一系统归属共享绑定；不使用创建者筛选操作目标。 */
+    /** 使用有效绑定的唯一索引匹配，已删除资源保留历史身份但不参与匹配及新建冲突判断。 */
     private List<Map<String,Object>> unityRows(String scope, String owner, String project, Collection<Long> numbers) {
         var args = new ArrayList<Object>(numbers.size() + 3);
         args.add(scope);
@@ -371,18 +371,18 @@ public class ArtResourceService {
         args.addAll(numbers);
         return jdbc.queryForList("""
                 SELECT r.id,r.unity_resource_id,r.unity_prefab_guid,r.content_state,r.content_format,r.current_revision,
-                       r.del_flag,EXISTS(SELECT 1 FROM wx_3d_model m
+                       EXISTS(SELECT 1 FROM wx_3d_model m
                            WHERE m.resource_id=r.id AND m.tenant_id=r.tenant_id AND m.del_flag='0'
                              AND m.resource_belong=CASE r.resource_scope
                                    WHEN 'GLOBAL_SYSTEM' THEN 'SYSTEM' ELSE 'MINE' END) AS directory_ready
                 FROM wx_3d_resource r WHERE r.upload_source='UNITY_EDITOR' AND r.resource_type='MODEL'
-                  AND r.resource_scope=? AND r.tenant_id=? AND r.unity_project_key=? AND r.unity_resource_id IN (
+                  AND r.resource_scope=? AND r.tenant_id=? AND r.unity_project_key=? AND r.unity_active_resource_id IN (
                 """ + String.join(",", Collections.nCopies(numbers.size(), "?")) + ")", args.toArray());
     }
 
     private static boolean unityReady(Map<String,Object> row) {
         Object directory = row.get("directory_ready");
-        return "READY".equals(row.get("content_state")) && "0".equals(row.get("del_flag"))
+        return "READY".equals(row.get("content_state"))
                 && "unity.assetbundle.v1".equals(row.get("content_format"))
                 && (Boolean.TRUE.equals(directory) || directory instanceof Number flag && flag.intValue() != 0);
     }
@@ -428,7 +428,7 @@ public class ArtResourceService {
                     jdbc.update("INSERT INTO wx_3d_resource(id,resource_name,resource_type,asset_name,resource_relative_path,resource_scope,tenant_id,content_state,create_by) VALUES(?,?,?,?,?,?,?,'PENDING',?)",
                             resource, m.get("resourceName").asText(), m.get("resourceType").asText(), m.get("assetName").asText(), "", scope, owner, actor.user());
                 } else {
-                    // 服务端来源与唯一绑定写在同一个资源 INSERT 中，竞争创建由唯一键裁决。
+                    // 待发布行也占用有效绑定，竞争创建和历史恢复仍由同一个唯一键裁决。
                     jdbc.update("""
                             INSERT INTO wx_3d_resource(id,resource_name,resource_type,asset_name,resource_relative_path,
                                 resource_scope,tenant_id,content_state,create_by,upload_source,unity_project_key,unity_resource_id,unity_prefab_guid)

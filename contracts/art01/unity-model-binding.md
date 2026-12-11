@@ -10,6 +10,8 @@
 
 后续沿用原操作查询、上传签发及提交子接口。新入口在资源行上保存来源与绑定，数据库唯一键裁决并发同号。已绑定返回 2030001022，预制体不符返回 2030001023，目标没有可维护目录返回 2030001024。修订竞争返回 2030001003。替换在申请和提交两处复核归属、目标、版本与权限。冻结后复用已读取的受控资源目录，将唯一模型入口的模型键、legacyId、项目键与预制体标识和操作记录逐项比对。
 
+删除事务提交后释放本地编号，保留历史资源、目录和修订的原身份。沿用原本地编号新建时分配新的服务器资源编号；尚未完成的上传仍占用有效绑定。恢复已删除资源时使用原绑定，若已有有效资源占用该编号，则返回 2030001025 并保留原删除状态。
+
 ## 共享物理包与多模型引用（MODEL-20）
 
 新版 Unity 创建和替换正文必须附带 `sharedPackageId`、`sharedPackagePath` 与 `modelData`（`modelName`、`category`、`assetName`）。旧版逐模型包操作正文不再接受；现有 Unity 模型由工作台重新上传，并按已有绑定逐项替换到共享包格式。现有模型数据不自动回填共享包关系。
@@ -28,10 +30,12 @@
 
 ## 批量查找
 
-提交到 POST resources/unity-bindings/match。正文为 { unityProjectKey, items: [{ unityResourceId, unityPrefabGuid }] }，每批 1～500 项。调用者须具备 dim3d:model:edit 及其归属的资源维护权限。结果的 data.items 保持输入顺序，每项包含 unityResourceId、unityPrefabGuid、status。MATCHED 还包含 resourceId 及 currentRevision，两者均为字符串。MISSING 表示该归属与项目没有绑定；BINDING_CONFLICT 表示本地号已归属于其他预制体；UNAVAILABLE 表示目标尚无可维护的就绪目录。后三种不返回资源编号或修订。
+提交到 POST resources/unity-bindings/match。正文为 { unityProjectKey, items: [{ unityResourceId, unityPrefabGuid }] }，每批 1～500 项。调用者须具备 dim3d:model:edit 及其归属的资源维护权限。结果的 data.items 保持输入顺序，每项包含 unityResourceId、unityPrefabGuid、status。MATCHED 还包含 resourceId 及 currentRevision，两者均为字符串。MISSING 表示该归属与项目没有有效绑定，含资源已删除的情况；BINDING_CONFLICT 表示本地号已归属于其他预制体；UNAVAILABLE 表示有效绑定尚无可维护的就绪目录。后三种不返回资源编号或修订。
 
 ## 网页读取及历史结构
 
 模型分页、详情、文件详情与文件访问沿用原权限，按已授权文件关联补充 uploadSource、contentFormat 和当前 revision。模型目录编号、服务器文件编号和 Unity 本地编号仍是独立字段。网页来源公开为 WEB，数据库沿用既有 WEB_UPLOAD 值。Unity 来源公开为 UNITY_EDITOR。未分类历史来源按缺省处理。受管格式沿用 unity.assetbundle.v1、model.gltf.v1、model.glb.v1，当前资源描述和固定修订签发合同不变。原生资源允许既有目录资料维护，文件替换从 Unity 工作台进行并保留原文件和目录关联。
 
 [数据库增量及审计](../../deploy/test148/migrations/model19/README.md)
+
+删除后重新上传需要在停写窗口先应用[有效绑定增量](../../deploy/test148/migrations/model20/002-active-unity-binding.up.sql)，再启动新版三维服务。增量只调整索引及其生成列，原绑定字段与历史数据保持原值。产生同号历史记录后，旧唯一键无法重建，应保留新结构并向前修复。
