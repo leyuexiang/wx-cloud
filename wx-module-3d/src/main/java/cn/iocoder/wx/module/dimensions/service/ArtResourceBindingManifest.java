@@ -28,12 +28,24 @@ public final class ArtResourceBindingManifest {
 
     public Map<String, Created> createAll(byte[] artifactBytes, ArtResourceArtifactSetVerifier.MetadataReader reader,
                                          Map<String, String> resourceIds) {
+        return createAll(artifactBytes, reader, resourceIds, false);
+    }
+
+    /** 投影用于跨端核验的候选绑定。固定模型修订的授权及保留由正式发布事务负责。 */
+    public Created createBakedSceneCandidate(byte[] artifactBytes, ArtResourceArtifactSetVerifier.MetadataReader reader,
+                                             String sourceKey, String resourceId) {
+        return createAll(artifactBytes, reader, Map.of(sourceKey, resourceId), true).get(sourceKey);
+    }
+
+    private Map<String, Created> createAll(byte[] artifactBytes, ArtResourceArtifactSetVerifier.MetadataReader reader,
+                                          Map<String, String> resourceIds, boolean bakedScene) {
         if (resourceIds == null || resourceIds.isEmpty() || resourceIds.size() > 4096) invalid();
         Map<String, byte[]> metadata = new HashMap<>();
         // 完整图只校验一次；所有模型复用同一份已核验元数据，不能在逐模型投影期间读到不同版本。
-        var artifact = artifacts.verify(artifactBytes, (path, maximum) -> metadata.computeIfAbsent(path, key -> {
+        ArtResourceArtifactSetVerifier.MetadataReader memoized = (path, maximum) -> metadata.computeIfAbsent(path, key -> {
             byte[] bytes = reader.read(key, maximum); return bytes == null ? null : bytes.clone();
-        }));
+        });
+        var artifact = bakedScene ? artifacts.verifyBakedSceneCandidate(artifactBytes, memoized) : artifacts.verify(artifactBytes, memoized);
         JsonNode source = parser.parse(artifactBytes);
         String packPath = source.path("packManifestPath").asText();
         JsonNode packs = parser.parse(metadata.get(packPath));
@@ -62,24 +74,28 @@ public final class ArtResourceBindingManifest {
             closure.forEach(file -> selected.put(file.path(), file));
             if (selected.values().stream().anyMatch(file -> file.size() > MAX_RUNTIME_FILE_BYTES)) invalid();
             if (entry.sceneNodesPath() != null) selected.put(entry.sceneNodesPath(), declarations.get(entry.sceneNodesPath()));
+            if (entry.bakedSceneDependenciesPath() != null)
+                selected.put(entry.bakedSceneDependenciesPath(), declarations.get(entry.bakedSceneDependenciesPath()));
             ObjectNode root = JSON.createObjectNode().put("schemaVersion", "wx.art-resource.v2")
-                    .put("resourceId", id).put("contentFormat", FORMAT).put("platform", artifact.platform())
+                    .put("resourceId", id).put("contentFormat", bakedScene ? ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT : FORMAT)
+                    .put("platform", artifact.platform())
                     .put("appCompatibility", source.path("appCompatibility").asText()).put("artifactHash", artifact.contentHash())
                     .put("unityVersion", source.path("unityVersion").asText());
             var capabilities = root.putArray("requiredCapabilities"); capabilities.add("artifact-entry-v1");
-            if (entry.kind().equals("SCENE")) capabilities.add("native-scene-v1");
+            if (entry.kind().equals("SCENE")) capabilities.add(bakedScene ? "baked-scene-prefab-v1" : "native-scene-v1");
             var target = root.putObject("entry").put("kind", entry.kind()).put("sourceKey", entry.sourceKey())
                     .put("packId", entry.packId()).put("assetName", entry.assetName())
                     .put("packagePath", byPack.get(entry.packId()).path("file").asText())
                     .put("nativeManifestPath", source.path("nativeManifestPath").asText())
                     .put("catalogPath", source.path("catalogPath").asText()).put("packManifestPath", packPath);
             if (entry.sceneNodesPath() != null) target.put("sceneNodesPath", entry.sceneNodesPath());
+            if (entry.bakedSceneDependenciesPath() != null) target.put("bakedSceneDependenciesPath", entry.bakedSceneDependenciesPath());
             var files = root.putArray("files");
             for (var file : selected.values()) files.addObject().put("path", file.path()).put("size", Long.toString(file.size())).put("sha256", file.sha256());
             root.put("contentHash", artifacts.canonicalHash(root));
             try {
                 byte[] bytes = JSON.writeValueAsBytes(root);
-                result.put(entry.sourceKey(), new Created(bytes, verify(bytes, id, ArtResourceManifestVerifier.sha256(bytes), "resource-binding.json")));
+                result.put(entry.sourceKey(), new Created(bytes, verify(bytes, id, ArtResourceManifestVerifier.sha256(bytes), "resource-binding.json", bakedScene)));
             } catch (ServiceException error) { throw error; }
             catch (Exception error) { throw ServiceException.of(INVALID_CLOSURE); }
         }
@@ -94,29 +110,45 @@ public final class ArtResourceBindingManifest {
 
     /** 固定修订读取时的结构及字节校验；发布阶段另须用 createAll 证明与完整制作产物的关联。 */
     public Verified verify(byte[] bytes, String expectedId, String expectedSha256, String manifestPath) {
+        return verify(bytes, expectedId, expectedSha256, manifestPath, false);
+    }
+
+    static boolean isSharedFormat(Object format) {
+        return FORMAT.equals(format) || ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT.equals(format);
+    }
+
+    Verified verifyStored(byte[] bytes, String id, String digest, String path, String format) {
+        if (!isSharedFormat(format)) invalid();
+        return verify(bytes, id, digest, path, ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT.equals(format));
+    }
+
+    private Verified verify(byte[] bytes, String expectedId, String expectedSha256, String manifestPath, boolean bakedScene) {
         positive(expectedId); ArtResourceManifestVerifier.requirePath(manifestPath);
         if (bytes == null || bytes.length == 0 || bytes.length > ArtResourceManifestVerifier.MAX_MANIFEST_BYTES) invalid();
         String sha = ArtResourceManifestVerifier.sha256(bytes);
         if (!ArtResourceManifestVerifier.digest(expectedSha256) || !sha.equals(expectedSha256)) throw ServiceException.of(CHECKSUM_MISMATCH);
         JsonNode root = parser.parse(bytes); depth(root, 1); fields(root, ROOT);
-        if (!text(root, "schemaVersion", 32).equals("wx.art-resource.v2") || !text(root, "contentFormat", 64).equals(FORMAT) ||
+        String format = bakedScene ? ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT : FORMAT;
+        if (!text(root, "schemaVersion", 32).equals("wx.art-resource.v2") || !text(root, "contentFormat", 64).equals(format) ||
                 !text(root, "resourceId", 19).equals(expectedId)) invalid();
         String platform = text(root, "platform", 32), hash = text(root, "contentHash", 64), artifactHash = text(root, "artifactHash", 64);
         if (!Set.of("WebGL", "StandaloneWindows64").contains(platform) || !ArtResourceManifestVerifier.digest(hash) ||
                 !ArtResourceManifestVerifier.digest(artifactHash) || !artifacts.canonicalHash(root).equals(hash)) invalid();
         String compatibility = text(root, "appCompatibility", 128), unityVersion = text(root, "unityVersion", 128);
         JsonNode entry = root.get("entry"); String kind = text(entry, "kind", 20);
-        if (!Set.of("MODEL", "SCENE").contains(kind)) invalid();
+        if (bakedScene ? !kind.equals("SCENE") : !Set.of("MODEL", "SCENE").contains(kind)) invalid();
         Set<String> entryFields = new HashSet<>(Set.of("kind", "sourceKey", "packId", "assetName", "packagePath", "nativeManifestPath", "catalogPath", "packManifestPath"));
-        if (kind.equals("SCENE")) entryFields.add("sceneNodesPath");
+        if (kind.equals("SCENE")) entryFields.add(bakedScene ? "bakedSceneDependenciesPath" : "sceneNodesPath");
         fields(entry, entryFields);
-        List<String> expectedCapabilities = kind.equals("SCENE") ? List.of("artifact-entry-v1", "native-scene-v1") : List.of("artifact-entry-v1");
+        List<String> expectedCapabilities = kind.equals("SCENE") ?
+                List.of("artifact-entry-v1", bakedScene ? "baked-scene-prefab-v1" : "native-scene-v1") : List.of("artifact-entry-v1");
         JsonNode caps = root.get("requiredCapabilities");
         if (!caps.isArray() || caps.size() != expectedCapabilities.size()) invalid();
         for (int i = 0; i < caps.size(); i++) if (!caps.get(i).isTextual() || !caps.get(i).asText().equals(expectedCapabilities.get(i))) invalid();
         String assetName = text(entry, "assetName", kind.equals("SCENE") ? 150 : 512);
         if (!assetName.startsWith("Assets/") || assetName.contains("\\") || Arrays.stream(assetName.split("/", -1)).anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals("..")) ||
-                kind.equals("SCENE") && !assetName.endsWith(".unity")) invalid();
+                kind.equals("SCENE") && !assetName.endsWith(bakedScene ? "/baked-scene.asset" : ".unity")) invalid();
+        if (bakedScene && !text(entry, "bakedSceneDependenciesPath", 512).equals(ArtResourceArtifactSetVerifier.BAKED_SCENE_DEPENDENCIES)) invalid();
         Map<String, String> checkedEntry = new TreeMap<>();
         entryFields.forEach(key -> {
             String value = text(entry, key, key.equals("assetName") ? 512 : 512);

@@ -45,6 +45,7 @@ class ArtResourceBatchServiceTest {
         db.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,resource_name VARCHAR(150),resource_type VARCHAR(20),asset_name VARCHAR(150),resource_relative_path VARCHAR(255),resource_scope VARCHAR(20),tenant_id VARCHAR(20),content_state VARCHAR(16),current_revision BIGINT DEFAULT 0,current_operation_id VARCHAR(36),content_hash VARCHAR(64),manifest_sha256 VARCHAR(64),storage_prefix VARCHAR(512),manifest_path VARCHAR(512),platform VARCHAR(20),content_format VARCHAR(32),app_compatibility VARCHAR(128),create_by BIGINT,update_by BIGINT,del_flag CHAR DEFAULT '0')");
         db.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,operation_type VARCHAR(16) CHECK(operation_type IN ('CREATE','REPLACE','DELETE','RESTORE')),resource_scope VARCHAR(20),tenant_id VARCHAR(20),operator_id BIGINT,request_hash VARCHAR(64),expected_revision BIGINT,committed_revision BIGINT,status VARCHAR(16) DEFAULT 'UPLOADING',storage_prefix VARCHAR(512),candidate_descriptor CLOB,before_snapshot CLOB,after_snapshot CLOB,expires_at TIMESTAMP,error_code VARCHAR(64))");
         db.execute("CREATE UNIQUE INDEX operation_resource ON wx_3d_resource_operation(id,resource_id)");
+        db.execute("ALTER TABLE wx_3d_resource ADD CONSTRAINT ck_dim3d_resource_ready CHECK(content_state<>'READY' OR platform='WebGL')");
         db.execute("ALTER TABLE wx_3d_resource ADD CONSTRAINT current_operation_resource FOREIGN KEY(current_operation_id,id) REFERENCES wx_3d_resource_operation(id,resource_id)");
         db.execute("CREATE TABLE wx_3d_model(id BIGINT PRIMARY KEY,resource_id BIGINT,model_file_id BIGINT,model_name VARCHAR(50),category VARCHAR(32),resource_belong VARCHAR(16),is_paid VARCHAR(16),status VARCHAR(16),tenant_id VARCHAR(20),data_user_id BIGINT,create_by BIGINT,update_by BIGINT,del_flag CHAR DEFAULT '0')");
         for (String table : List.of("wx_3d_icon", "wx_3d_template")) db.execute("CREATE TABLE " + table + "(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),status VARCHAR(16),del_flag CHAR DEFAULT '0')");
@@ -52,7 +53,9 @@ class ArtResourceBatchServiceTest {
         String ddl = Files.readString(Path.of("deploy/test148/migrations/base-art01/001-base-art-publish.up.sql"));
         // H2 默认字符串区分大小写；只移除 MySQL 引擎和显式字符集语法，约束及 SQL 仍实际执行。
         ddl = ddl.replaceAll("(?m)^--.*$", "").replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
-                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "");
+                .replace(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "")
+                .replace("DROP CHECK ck_dim3d_resource_ready", "DROP CONSTRAINT ck_dim3d_resource_ready")
+                .replace(" AS BINARY)", " AS VARBINARY(512))");
         for (String statement : ddl.split(";")) if (!statement.isBlank()) db.execute(statement);
         access = mock(ArtResourceAccess.class); when(access.actor()).thenReturn(new ArtResourceAccess.Actor(7, 42));
         dictionaries = mock(DictDataApi.class); when(dictionaries.validateDictDataList(anyString(), anyCollection())).thenReturn(CommonResult.success(true));
@@ -279,7 +282,15 @@ class ArtResourceBatchServiceTest {
     }
     @Test void actualUnityBytesFreezeThroughRealSqlGroupCommit() throws Exception {
         String actual = System.getProperty("bar.artifact.root"); org.junit.jupiter.api.Assumptions.assumeTrue(actual != null);
-        Path root = Path.of(actual); ObjectNode artifact = (ObjectNode) json.readTree(Files.readAllBytes(root.resolve("artifact-set.json")));
+        actualPublish(Path.of(actual), 3, System.getProperty("bar.batch.output"));
+    }
+    @Test void oneHundredModelsShareTenEntrancePackages() throws Exception {
+        String actual = System.getProperty("bar.capacity.root"); org.junit.jupiter.api.Assumptions.assumeTrue(actual != null);
+        actualPublish(Path.of(actual), 100, System.getProperty("bar.capacity.output"));
+    }
+    void actualPublish(Path root, int expectedModels, String output) throws Exception {
+        ObjectNode artifact = (ObjectNode) json.readTree(Files.readAllBytes(root.resolve("artifact-set.json")));
+        assertEquals(expectedModels, artifact.path("entries").size());
         request.set("artifactSet", artifact); ObjectNode plan = (ObjectNode) request.path("plan");
         plan.put("sourceNamespace", artifact.path("sourceNamespace").asText()).put("artifactHash", artifact.path("contentHash").asText());
         var bindings = ((ObjectNode) plan.path("groups").get(0)).putArray("bindings");
@@ -292,9 +303,11 @@ class ArtResourceBatchServiceTest {
             byte[] bytes = Files.readAllBytes(root.resolve(path)); files.put(path, bytes);
             if (metadataPaths.contains(path)) metadata.addObject().put("path", path).put("base64", Base64.getEncoder().encodeToString(bytes));
         }
-        var receipt = publish(); assertEquals("COMMITTED", receipt.path("status").asText()); assertEquals(6, count("wx_3d_art_object"));
-        assertEquals(3, count("wx_3d_art_pack_identity")); assertEquals(3, count("wx_3d_model"));
-        String output = System.getProperty("bar.batch.output");
+        var receipt = publish(); assertEquals("COMMITTED", receipt.path("status").asText());
+        // 释放主清单只用于完整制作预检，其余唯一文件投影至共享对象，各模型只有独立的小描述。
+        assertEquals(artifact.path("files").size() - 1, count("wx_3d_art_object"));
+        assertEquals(expectedModels == 100 ? 11 : 3, count("wx_3d_art_pack_identity")); assertEquals(expectedModels, count("wx_3d_model"));
+        assertEquals(expectedModels, new HashSet<>(ids(receipt)).size());
         if (output != null) {
             Path destination = Path.of(output).toAbsolutePath(); assertTrue(destination.startsWith(Path.of("D:/UnityProject/jtyf-dts-webgpu/artifacts/Builds/latest")));
             Files.createDirectory(destination); Files.createDirectory(destination.resolve("bindings"));

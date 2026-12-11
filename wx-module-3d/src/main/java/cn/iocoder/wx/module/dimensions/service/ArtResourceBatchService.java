@@ -34,7 +34,9 @@ public class ArtResourceBatchService {
     @Resource private ArtResourceObjectStore store;
     @Resource private ArtSharedArtifactStore shared;
     @Resource private ArtResourceUploadSigner uploads;
+    @Resource private ArtBakedSceneModelPins bakedModelPins;
     @Value("${dim3d.resource.batch-enabled:false}") private boolean enabled;
+    @Value("${dim3d.resource.baked-scene-batch-enabled:false}") private boolean bakedSceneEnabled;
     private final ArtResourcePublishPlanVerifier plans = new ArtResourcePublishPlanVerifier();
     private final ArtResourceArtifactSetVerifier artifacts = new ArtResourceArtifactSetVerifier();
     private final ArtResourceBindingManifest manifests = new ArtResourceBindingManifest();
@@ -47,7 +49,11 @@ public class ArtResourceBatchService {
     private final Semaphore work = new Semaphore(2);
     private record Envelope(ObjectNode request, ObjectNode plan, byte[] artifactBytes,
                             ArtResourceArtifactSetVerifier.Verified artifact, Map<String, byte[]> metadata,
-                            List<ArtResourceManifestVerifier.FileSpec> files, Set<String> nativeFiles) {}
+                            List<ArtResourceManifestVerifier.FileSpec> files, Set<String> nativeFiles) {
+        String compatibility() { return request.path("artifactSet").path("appCompatibility").asText(); }
+        String format() { return bakedScene() ? ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT : ArtResourceBindingManifest.FORMAT; }
+        boolean bakedScene() { return ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT.equals(request.path("artifactSet").path("contentFormat").asText()); }
+    }
     private record Scope(ArtResourceAccess.Actor actor, ArtResourcePublishPlanVerifier.Domain domain, String id) {}
     private record State(Map<String, Map<String, Object>> sources, Map<String, Map<String, Object>> resources,
                          Map<String, Map<String, Object>> models, Map<String, List<Map<String, Object>>> directories,
@@ -72,6 +78,7 @@ public class ArtResourceBatchService {
                 return prepared(existing, scope);
             }
             Envelope envelope = envelope(request);
+            if (envelope.bakedScene()) bakedModelPins.verify(envelope.artifact(), scope.domain(), envelope.compatibility());
             var categories = categories(plan);
             ensureNamespace(scope, space);
             tx(() -> {
@@ -93,6 +100,9 @@ public class ArtResourceBatchService {
                     var rows = receipt.putArray("bindings");
                     for (var binding : group.bindings()) {
                         Map<String, Object> source = state.sources().get(binding.sourceKey());
+                        if (envelope.bakedScene() && binding.action().equals("REPLACE") &&
+                                !envelope.artifact().platform().equals(state.resources().get(binding.resourceId()).get("platform")))
+                            throw ServiceException.of(INCOMPATIBLE_PLAYER);
                         String id;
                         if (binding.action().equals("CREATE")) {
                             if (source != null && !"UNPUBLISHED".equals(source.get("mapping_state"))) throw ServiceException.of(REVISION_CONFLICT);
@@ -100,16 +110,16 @@ public class ArtResourceBatchService {
                                 id = Long.toString(IdWorker.getId()); long directory = IdWorker.getId();
                                 jdbc.update("INSERT INTO wx_3d_resource(id,resource_name,resource_type,asset_name,resource_relative_path,resource_scope,tenant_id,content_state,current_revision,content_format,platform,app_compatibility,create_by) VALUES(?,?,?,?,?,?,?,'PENDING',0,?,?,?,?)",
                                         id, binding.metadata().resourceName(), binding.entry().kind(), binding.entry().assetName(), "", scope.domain().scope(), scope.domain().owner(),
-                                        ArtResourceBindingManifest.FORMAT, envelope.artifact().platform(), envelope.request().path("artifactSet").path("appCompatibility").asText(), scope.actor().user());
+                                        envelope.format(), envelope.artifact().platform(), envelope.compatibility(), scope.actor().user());
                                 jdbc.update("INSERT INTO wx_3d_art_source(domain_id,source_namespace,source_key,resource_id,directory_id,mapping_state,reserved_operation_id,resource_kind) VALUES(?,?,?,?,?,'RESERVED',?,?)",
                                         scope.id(), space, binding.sourceKey(), id, directory, operation, binding.entry().kind());
                             } else {
                                 id = source.get("resource_id").toString(); var resource = state.resources().get(id);
                                 if (!"PENDING".equals(resource.get("content_state")) || !"0".equals(resource.get("del_flag"))) throw ServiceException.of(RESOURCE_DELETED);
                                 jdbc.update("UPDATE wx_3d_art_source SET mapping_state='RESERVED',reserved_operation_id=?,resource_kind=? WHERE resource_id=?", operation, binding.entry().kind(), id);
-                                jdbc.update("UPDATE wx_3d_resource SET resource_name=?,resource_type=?,asset_name=?,platform=?,app_compatibility=? WHERE id=?",
+                                jdbc.update("UPDATE wx_3d_resource SET resource_name=?,resource_type=?,asset_name=?,platform=?,app_compatibility=?,content_format=? WHERE id=?",
                                         binding.metadata().resourceName(), binding.entry().kind(), binding.entry().assetName(), envelope.artifact().platform(),
-                                        envelope.request().path("artifactSet").path("appCompatibility").asText(), id);
+                                        envelope.compatibility(), envelope.format(), id);
                             }
                             rows.addObject().put("sourceKey", binding.sourceKey()).put("action", binding.action()).put("resourceId", id).put("revision", "0")
                                     .putNull("metadataHash").putNull("contentArtifactHash");
@@ -146,6 +156,7 @@ public class ArtResourceBatchService {
         ObjectNode result = JSON.createObjectNode(); var rows = result.putArray("sources");
         // 预览采用有界游标，不为读取面板锁住整个制作命名空间；准备和提交仍会重验完整可信快照。
         var page = jdbc.queryForList("SELECT s.*,r.current_revision,r.resource_type,r.resource_scope,r.tenant_id AS resource_owner,r.del_flag AS resource_deleted," +
+                "r.content_format,r.content_hash,r.manifest_sha256,r.platform,r.app_compatibility," +
                 "m.model_name,m.category,m.del_flag AS directory_deleted FROM wx_3d_art_source s JOIN wx_3d_resource r ON r.id=s.resource_id " +
                 "LEFT JOIN wx_3d_model m ON m.id=s.directory_id AND m.resource_id=s.resource_id AND m.tenant_id=r.tenant_id " +
                 "WHERE s.domain_id=? AND s.source_namespace=? AND s.source_key>? ORDER BY s.source_key LIMIT 501", scope.id(), sourceNamespace, after);
@@ -159,6 +170,14 @@ public class ArtResourceBatchService {
                         .put("metadataHash", plans.metadataHash(source.get("model_name").toString(), source.get("category").toString())).put("artifactHash", source.get("artifact_hash").toString())
                         .put("packId", source.get("pack_id").toString()).put("assetName", source.get("asset_name").toString()).put("resourceName", source.get("model_name").toString())
                         .put("category", source.get("category").toString()).put("deleted", !"0".equals(source.get("resource_deleted")) || !"0".equals(source.get("directory_deleted")));
+                // 同一行读取资源修订、摘要和平台，制作端无需为每个模型单独调用当前资源接口。
+                if (bakedSceneEnabled) item.put("platform", Objects.toString(source.get("platform"), ""));
+                if (bakedSceneEnabled && "MODEL".equals(source.get("resource_type"))) {
+                    item.put("contentFormat", Objects.toString(source.get("content_format"), ""))
+                            .put("contentHash", Objects.toString(source.get("content_hash"), ""))
+                            .put("manifestSha256", Objects.toString(source.get("manifest_sha256"), ""))
+                            .put("appCompatibility", Objects.toString(source.get("app_compatibility"), ""));
+                }
             }
         }
         return result.put("nextCursor", page.size() > count ? page.get(count - 1).get("source_key").toString() : "");
@@ -211,8 +230,15 @@ public class ArtResourceBatchService {
                 Map<String, String> changes = new TreeMap<>();
                 reservation.group().bindings().stream().filter(ArtResourcePublishPlanVerifier.Binding::contentChanged)
                         .forEach(binding -> changes.put(binding.sourceKey(), reservation.ids().get(binding.sourceKey())));
-                Map<String, ArtResourceBindingManifest.Created> descriptions = changes.isEmpty() ? Map.of() :
-                        manifests.createAll(input.artifactBytes(), (path, maximum) -> input.metadata().get(path), changes);
+                Map<String, ArtResourceBindingManifest.Created> descriptions;
+                ArtResourceArtifactSetVerifier.MetadataReader metadataReader = (path, maximum) -> input.metadata().get(path);
+                if (changes.isEmpty()) descriptions = Map.of();
+                else if (input.bakedScene()) {
+                    bakedModelPins.verify(input.artifact(), scope.domain(), input.compatibility());
+                    var target = changes.entrySet().iterator().next();
+                    descriptions = Map.of(target.getKey(), manifests.createBakedSceneCandidate(input.artifactBytes(),
+                            metadataReader, target.getKey(), target.getValue()));
+                } else descriptions = manifests.createAll(input.artifactBytes(), metadataReader, changes);
                 Map<String, ArtResourceManifestVerifier.FileSpec> needed = new TreeMap<>();
                 descriptions.values().forEach(created -> created.manifest().files().forEach(file -> needed.putIfAbsent(file.path(), file)));
                 verifyCoexistence(input, reservation.group(), scope, space);
@@ -229,8 +255,9 @@ public class ArtResourceBatchService {
                     if (!"VERIFYING".equals(group.get("status")) || !reservation.attempt().equals(group.get("attempt_id"))) return null;
                     live(op); State state = state(scope, space, currentCategories);
                     var checked = checkGroup(input, groupId, state); assigned(checked, state, operation);
+                    if (input.bakedScene() && !frozen.isEmpty()) bakedModelPins.lock(input.artifact().modelPins(), scope.domain());
                     registerPackIdentities(input, checked, scope);
-                    finish(op, checked, scope, state, frozen);
+                    finish(op, checked, scope, state, frozen, input);
                     return null;
                 });
             } catch (ServiceException failure) { markFailure(operation, groupId, scope, reservation.attempt(), failure); }
@@ -253,7 +280,8 @@ public class ArtResourceBatchService {
         return receipt(rawOperation(operation), scope);
     }
 
-    private void finish(Map<String, Object> op, ArtResourcePublishPlanVerifier.Group group, Scope scope, State state, Map<String, Frozen> frozen) {
+    private void finish(Map<String, Object> op, ArtResourcePublishPlanVerifier.Group group, Scope scope, State state,
+                        Map<String, Frozen> frozen, Envelope input) {
         var receipt = JSON.createObjectNode().put("groupId", group.groupId()).put("status", "COMMITTED").putNull("errorCode");
         var results = receipt.putArray("bindings"); String operation = op.get("id").toString(), space = op.get("source_namespace").toString();
         for (var binding : group.bindings()) {
@@ -271,15 +299,16 @@ public class ArtResourceBatchService {
                         history, id, binding.action(), scope.domain().scope(), scope.domain().owner(), scope.actor().user(), op.get("plan_hash"), revision - 1,
                         content.prefix(), write(JSON.createObjectNode().put("batchOperationId", operation).put("groupId", group.groupId())), Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC).plusDays(1)));
                 jdbc.update("UPDATE wx_3d_resource SET current_revision=?,current_operation_id=?,storage_prefix=?,manifest_path='manifest.json',manifest_sha256=?,content_hash=?,content_format=?,platform=?,app_compatibility=?,content_state='READY',asset_name=?,update_by=? WHERE id=?",
-                        revision, history, content.prefix(), manifest.manifestSha256(), manifest.contentHash(), ArtResourceBindingManifest.FORMAT,
+                        revision, history, content.prefix(), manifest.manifestSha256(), manifest.contentHash(), input.format(),
                         manifest.platform(), manifest.compatibility(), binding.entry().assetName(), scope.actor().user(), id);
                 resource.put("current_revision", revision); resource.put("current_operation_id", history); resource.put("storage_prefix", content.prefix());
                 resource.put("manifest_path", "manifest.json"); resource.put("manifest_sha256", manifest.manifestSha256()); resource.put("content_hash", manifest.contentHash());
-                resource.put("content_format", ArtResourceBindingManifest.FORMAT); resource.put("platform", manifest.platform());
+                resource.put("content_format", input.format()); resource.put("platform", manifest.platform());
                 resource.put("app_compatibility", manifest.compatibility()); resource.put("content_state", "READY");
                 artifactHash = manifest.artifactHash();
                 jdbc.update("INSERT INTO wx_3d_art_binding(resource_id,revision,domain_id,artifact_hash,source_namespace,source_key,pack_id,asset_name,manifest_prefix,manifest_path,manifest_sha256,content_hash) VALUES(?,?,?,?,?,?,?,?,?,'manifest.json',?,?)",
                         id, revision, scope.id(), artifactHash, space, binding.sourceKey(), binding.entry().packId(), binding.entry().assetName(), content.prefix(), manifest.manifestSha256(), manifest.contentHash());
+                if (input.bakedScene()) bakedModelPins.save(id, revision, input.artifact().modelPins());
                 jdbc.update("UPDATE wx_3d_art_source SET mapping_state='ACTIVE',reserved_operation_id=NULL,resource_kind=?,artifact_hash=?,pack_id=?,asset_name=? WHERE resource_id=?",
                         binding.entry().kind(), artifactHash, binding.entry().packId(), binding.entry().assetName(), id);
                 source.put("artifact_hash", artifactHash);
@@ -326,7 +355,10 @@ public class ArtResourceBatchService {
             } catch (IllegalArgumentException error) { throw ServiceException.of(INVALID_CLOSURE); }
         }
         Set<String> consumed = new HashSet<>();
-        var artifact = artifacts.verify(artifactBytes, (path, maximum) -> { consumed.add(path); return metadata.get(path); });
+        boolean bakedScene = ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT.equals(artifactSet.path("contentFormat").asText());
+        if (bakedScene && !bakedSceneEnabled) throw ServiceException.of(SCHEMA_NOT_READY);
+        ArtResourceArtifactSetVerifier.MetadataReader metadataReader = (path, maximum) -> { consumed.add(path); return metadata.get(path); };
+        var artifact = bakedScene ? artifacts.verifyBakedSceneCandidate(artifactBytes, metadataReader) : artifacts.verify(artifactBytes, metadataReader);
         if (!consumed.equals(metadata.keySet())) throw ServiceException.of(INVALID_CLOSURE);
         JsonNode packs = smallJson.parse(metadata.get(artifactSet.path("packManifestPath").asText()));
         Map<String, JsonNode> byPack = new TreeMap<>(String.CASE_INSENSITIVE_ORDER); Set<String> nativeFiles = new HashSet<>();
@@ -340,6 +372,7 @@ public class ArtResourceBatchService {
             for (JsonNode dependency : pack.path("dependencies")) needed.add(byPack.get(dependency.asText()).path("file").asText());
             needed.add(artifactSet.path("catalogPath").asText()); needed.add(artifactSet.path("packManifestPath").asText()); needed.add(artifactSet.path("nativeManifestPath").asText());
             if (entry.sceneNodesPath() != null) needed.add(entry.sceneNodesPath());
+            if (entry.bakedSceneDependenciesPath() != null) needed.add(entry.bakedSceneDependenciesPath());
         }
         // 产物归档合同可以容纳更大的 Windows 文件；当前发布格式必须先满足真实消费者的预算。
         if (artifact.files().stream().anyMatch(file -> needed.contains(file.path()) && file.size() > ArtResourceBindingManifest.MAX_RUNTIME_FILE_BYTES))
@@ -380,7 +413,9 @@ public class ArtResourceBatchService {
                     binding.resourceId(), binding.expectedRevision(), scope.id());
             if (rows.size() != 1) throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
             var row = rows.get(0); String prefix = row.get("manifest_prefix").toString(), path = row.get("manifest_path").toString();
-            var checked = manifests.verify(store.readManifest(prefix, path), binding.resourceId(), row.get("manifest_sha256").toString(), path);
+            byte[] raw = store.readManifest(prefix, path);
+            var checked = manifests.verifyStored(raw, binding.resourceId(), row.get("manifest_sha256").toString(), path,
+                    smallJson.parse(raw).path("contentFormat").asText());
             if (!inspected.add(checked.contentHash())) continue;
             var file = checked.files().stream().filter(value -> value.path().equals(checked.entry().get("packManifestPath"))).findFirst().orElseThrow();
             var location = shared.location(scope.id(), file);
@@ -433,7 +468,7 @@ public class ArtResourceBatchService {
             if (!"ACTIVE".equals(source.get("mapping_state"))) continue;
             var directory = models.get(source.get("directory_id").toString());
             if (directory == null || !id.equals(directory.get("resource_id").toString()) || !scope.domain().owner().equals(directory.get("tenant_id")) ||
-                    !ArtResourceBindingManifest.FORMAT.equals(resource.get("content_format"))) throw ServiceException.of(INVALID_OPERATION_STATE);
+                    !ArtResourceBindingManifest.isSharedFormat(resource.get("content_format"))) throw ServiceException.of(INVALID_OPERATION_STATE);
             current.put(key, new ArtResourcePublishPlanVerifier.Current(scope.domain(), id, number(resource.get("current_revision")), resource.get("resource_type").toString(),
                     source.get("artifact_hash").toString(), source.get("pack_id").toString(), source.get("asset_name").toString(), directory.get("model_name").toString(),
                     directory.get("category").toString(), !"0".equals(resource.get("del_flag")) || !"0".equals(directory.get("del_flag"))));
@@ -537,7 +572,9 @@ public class ArtResourceBatchService {
         ObjectNode value = JSON.createObjectNode().put("schemaVersion", "wx.art-publish-api.v1").put("enabled", enabled)
                 .put("maximumRequestBytes", MAX_REQUEST_BYTES).put("maximumBindings", 4096).put("maximumGroups", 256)
                 .put("maximumRuntimeFileBytes", ArtResourceBindingManifest.MAX_RUNTIME_FILE_BYTES);
-        value.putArray("contentFormats").add(ArtResourceBindingManifest.FORMAT); return value;
+        var formats = value.putArray("contentFormats").add(ArtResourceBindingManifest.FORMAT);
+        if (enabled && bakedSceneEnabled) formats.add(ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT);
+        return value;
     }
     private void requireEnabled() { if (!enabled) throw ServiceException.of(SCHEMA_NOT_READY); }
     private void updateSummary(String operation) {

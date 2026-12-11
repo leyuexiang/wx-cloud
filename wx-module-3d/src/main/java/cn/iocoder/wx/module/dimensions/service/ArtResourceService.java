@@ -51,9 +51,10 @@ public class ArtResourceService {
         var actor=access.actor();
         var row=visible(id,actor,false);
         if(!"READY".equals(row.get("content_state"))) throw ServiceException.of(NOT_VISIBLE);
-        if (ArtResourceBindingManifest.FORMAT.equals(row.get("content_format")) &&
+        String format = Objects.toString(row.get("content_format"), "");
+        if (ArtResourceBindingManifest.isSharedFormat(format) &&
                 (acceptedFormats == null || acceptedFormats.length() > 256 ||
-                 !Arrays.asList(acceptedFormats.split(",", -1)).contains(ArtResourceBindingManifest.FORMAT)))
+                 !Arrays.asList(acceptedFormats.split(",", -1)).contains(format)))
             throw ServiceException.of(INCOMPATIBLE_PLAYER);
         applyDirectoryNames(List.of(row));
         var out=summary(row); out.remove("resourceType");
@@ -64,14 +65,14 @@ public class ArtResourceService {
     }
     /** 新资源的展示名称由规范目录维护，内容修订与主表历史制作名保持独立；分页一次批量查询。 */
     private void applyDirectoryNames(List<Map<String,Object>> rows) {
-        var ids = rows.stream().filter(row -> ArtResourceBindingManifest.FORMAT.equals(row.get("content_format")))
+        var ids = rows.stream().filter(row -> ArtResourceBindingManifest.isSharedFormat(row.get("content_format")))
                 .map(row -> row.get("id")).toList();
         if (ids.isEmpty()) return;
         Map<String,String> names = new HashMap<>();
         for (var row : jdbc.queryForList("SELECT s.resource_id,m.model_name FROM wx_3d_art_source s JOIN wx_3d_resource r ON r.id=s.resource_id " +
                 "JOIN wx_3d_model m ON m.id=s.directory_id AND m.resource_id=s.resource_id AND m.tenant_id=r.tenant_id AND m.del_flag='0' WHERE s.resource_id IN (" +
                 String.join(",", Collections.nCopies(ids.size(), "?")) + ")", ids.toArray())) names.put(row.get("resource_id").toString(), row.get("model_name").toString());
-        for (var row : rows) if (ArtResourceBindingManifest.FORMAT.equals(row.get("content_format"))) {
+        for (var row : rows) if (ArtResourceBindingManifest.isSharedFormat(row.get("content_format"))) {
             String name = names.get(row.get("id").toString());
             if (name == null) throw ServiceException.of(NOT_VISIBLE);
             row.put("resource_name", name);
@@ -94,7 +95,7 @@ public class ArtResourceService {
         var files=verifiedSnapshotFiles(snapshot,id,contentHash,prefix,manifest);
         if(!path.equals(manifest) && files.stream().noneMatch(file->file.path().equals(path)))
             throw ServiceException.of(NOT_VISIBLE);
-        if (ArtResourceBindingManifest.FORMAT.equals(snapshot.path("content_format").asText()) && !path.equals(manifest)) {
+        if (ArtResourceBindingManifest.isSharedFormat(snapshot.path("content_format").asText()) && !path.equals(manifest)) {
             var member = files.stream().filter(file -> file.path().equals(path)).findFirst().orElseThrow();
             String domain = shared.revisionDomain(id, revision, row.get("resource_scope").toString(), row.get("tenant_id").toString(), snapshot);
             return shared.sign(domain, member);
@@ -173,8 +174,8 @@ public class ArtResourceService {
         String format=snapshot.path("content_format").asText("unity.assetbundle.v1");
         String digest=snapshot.path("manifest_sha256").asText();
         switch(format) {
-            case ArtResourceBindingManifest.FORMAT -> {
-                var checked=bindings.verify(store.readManifest(prefix,manifest),id,digest,manifest);
+            case ArtResourceBindingManifest.FORMAT, ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT -> {
+                var checked=bindings.verifyStored(store.readManifest(prefix,manifest),id,digest,manifest,format);
                 if(!contentHash.equals(checked.contentHash()) || !checked.platform().equals(snapshot.path("platform").asText()) ||
                         !checked.compatibility().equals(snapshot.path("app_compatibility").asText())) throw ServiceException.of(CHECKSUM_MISMATCH);
                 return checked.files();
@@ -245,7 +246,7 @@ public class ArtResourceService {
                     resource,m.get("resourceName").asText(),m.get("resourceType").asText(),m.get("assetName").asText(),"",scope,owner,actor.user());
             } else {
                 var row=visible(body.get("resourceId").asText(),actor,type.equals("RESTORE"));
-                if (type.equals("REPLACE") && ArtResourceBindingManifest.FORMAT.equals(row.get("content_format")))
+                if (type.equals("REPLACE") && ArtResourceBindingManifest.isSharedFormat(row.get("content_format")))
                     throw ServiceException.of(MANAGED_STORAGE_WRITE_FORBIDDEN);
                 if(!modelImport && type.equals("REPLACE") && "WEB_UPLOAD".equals(row.get("upload_source")))
                     throw ServiceException.of(INVALID_OPERATION_STATE);

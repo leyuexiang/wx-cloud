@@ -39,6 +39,13 @@ class ArtResourceBindingManifestTest {
         assertThrows(ServiceException.class, () -> create(root, Map.of("unknown", "100")));
         assertThrows(ServiceException.class, () -> create(root, Map.of("model/0-0", "100", "model/0-1", "100")));
     }
+    @Test void legacyAttachedLightingNeedsExplicitConsumerUpgrade() {
+        var model = new ArtResourceArtifactSetVerifier.Entry("model/pump", "MODEL", "models/pump", "Assets/pump.prefab", null);
+        var lighting = new ArtResourceArtifactSetVerifier.Entry("lighting-manifest/pump", "LIGHTING", "lighting/pump", "Assets/light.json", null);
+        var artifact = new ArtResourceArtifactSetVerifier.Verified("a".repeat(64), "WebGL", "art/test",
+                Map.of(model.sourceKey(), model, lighting.sourceKey(), lighting), List.of(), 0);
+        assertThrows(ServiceException.class, () -> ArtResourceBindingManifest.requireSupportedEntry(artifact, model));
+    }
     @Test void unknownCapabilityRejectedEvenWithRecomputedHash() throws Exception {
         var value = create(Path.of("contracts/art01/artifact-set-fixtures/models"), Map.of("model/0-0", "100")).get("model/0-0");
         ObjectNode root = (ObjectNode) json.readTree(value.bytes()); root.withArray("requiredCapabilities").add("future-unknown");
@@ -60,6 +67,21 @@ class ArtResourceBindingManifestTest {
             assertTrue(destination.startsWith(Path.of("D:/UnityProject/jtyf-dts-webgpu/artifacts/Builds/latest")));
             Files.createDirectory(destination);
             for (var value : result.values()) Files.write(destination.resolve(value.manifest().resourceId() + ".json"), value.bytes());
+        }
+    }
+    @Test void actualSceneAndModelShareDependencyWithoutSharingResourceIdentity() throws Exception {
+        String value = System.getProperty("bar.scene.root"); org.junit.jupiter.api.Assumptions.assumeTrue(value != null);
+        Path root = Path.of(value);
+        var result = create(root, Map.of("model/sample", "200", "scene/sample", "201"));
+        assertEquals(2, result.size());
+        var model = result.get("model/sample").manifest(); var scene = result.get("scene/sample").manifest();
+        assertEquals("SCENE", scene.kind()); assertEquals("MODEL", model.kind());
+        assertEquals(4, scene.files().stream().filter(file -> model.files().contains(file)).count());
+        String output = System.getProperty("bar.scene.output");
+        if (output != null) {
+            Path destination = Path.of(output).toAbsolutePath(); assertTrue(destination.startsWith(Path.of("D:/UnityProject/jtyf-dts-webgpu/artifacts/Builds/latest")));
+            Files.createDirectory(destination);
+            for (var binding : result.values()) Files.write(destination.resolve(binding.manifest().resourceId() + ".json"), binding.bytes());
         }
     }
 }

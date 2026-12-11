@@ -123,9 +123,10 @@ public class ArtResourceTransactionService {
         var row=rows.get(0);JsonNode snapshot=parse(row.get("operation_type").equals("DELETE")?row.get("before_snapshot"):row.get("after_snapshot"));
         JsonNode resource=snapshot.get("resource");if(resource==null||!"READY".equals(resource.path("content_state").asText()))throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
         String prefix=text(resource,"storage_prefix"),path=text(resource,"manifest_path");
-        if (ArtResourceBindingManifest.FORMAT.equals(resource.path("content_format").asText())) {
+        String format = resource.path("content_format").asText();
+        if (ArtResourceBindingManifest.isSharedFormat(format)) {
             String id = op.get("resource_id").toString();
-            var checked = new ArtResourceBindingManifest().verify(store.readManifest(prefix, path), id, text(resource, "manifest_sha256"), path);
+            var checked = new ArtResourceBindingManifest().verifyStored(store.readManifest(prefix, path), id, text(resource, "manifest_sha256"), path, format);
             String domain = shared.revisionDomain(id, resource.path("current_revision").asText(), op.get("resource_scope").toString(), op.get("tenant_id").toString(), resource);
             for (var file : checked.files()) shared.verify(domain, file);
             var bindings = jdbc.queryForList("SELECT * FROM wx_3d_art_binding WHERE resource_id=? AND revision=? AND domain_id=?", id, resource.path("current_revision").asText(), domain);
@@ -159,6 +160,8 @@ public class ArtResourceTransactionService {
             // 与发布共用资源行锁，并使用当前锁定读，避免旧事务快照漏看刚提交的引用。
             if(!jdbc.queryForList("SELECT id FROM wx_3d_scene_publication_resource WHERE resource_id=? LIMIT 1 FOR UPDATE",resource.get("id")).isEmpty())
                 throw ServiceException.of(RESOURCE_REFERENCED);
+            if ("MODEL".equals(resource.get("resource_type")) && ArtResourceBindingManifest.isSharedFormat(resource.get("content_format")) &&
+                    isPinnedBakedModel(resource.get("id"))) throw ServiceException.of(RESOURCE_REFERENCED);
             jdbc.update("UPDATE wx_3d_resource SET del_flag='1',current_revision=?,current_operation_id=?,update_by=? WHERE id=?",revision+1,operation,actor.user(),resource.get("id"));
             for(String table:DIRECTORIES)jdbc.update("UPDATE "+table+" SET del_flag='1',status='OFFLINE' WHERE resource_id=? AND tenant_id=?",resource.get("id"),resource.get("tenant_id"));
         }else{
@@ -170,8 +173,23 @@ public class ArtResourceTransactionService {
         if (pointer.get("binding") instanceof Map<?,?> binding) {
             @SuppressWarnings("unchecked") Map<String,Object> previousBinding = (Map<String,Object>) binding;
             shared.restoreBinding(resource.get("id").toString(), revision + 1, previousBinding);
+            if (ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT.equals(pointer.get("content_format")))
+                jdbc.update("INSERT INTO wx_3d_art_scene_model_pin(scene_resource_id,scene_revision,model_guid,model_resource_id,model_revision) " +
+                        "SELECT scene_resource_id,?,model_guid,model_resource_id,model_revision FROM wx_3d_art_scene_model_pin " +
+                        "WHERE scene_resource_id=? AND scene_revision=?", revision + 1, resource.get("id"), previousBinding.get("revision"));
         }
         return true;
+    }
+    private boolean isPinnedBakedModel(Object resourceId) {
+        // 尚未部署场景扩展的数据库仍能维护原资源。扩展部署后即使暂停新发布，也保留已提交的固定引用保护。
+        try {
+            return !jdbc.queryForList("SELECT scene_resource_id FROM wx_3d_art_scene_model_pin " +
+                    "WHERE model_resource_id=? LIMIT 1 FOR UPDATE", resourceId).isEmpty();
+        } catch (org.springframework.jdbc.BadSqlGrammarException error) {
+            // 只兼容尚无扩展表的旧结构。其它查询错误不能放过删除保护。
+            if ("42S02".equals(error.getSQLException().getSQLState())) return false;
+            throw error;
+        }
     }
     /** 由模型执行器在持有资源、操作及导入任务锁的事务中调用。 */
     boolean commitModel(Map<String,Object> resource,Map<String,Object> op,ModelImportPublication.Ready ready,
@@ -288,7 +306,7 @@ public class ArtResourceTransactionService {
     /** 同内容修订保留原对象键与快照。修订递增使尚未提交的旧归属操作失效。 */
     void moveModelScope(Map<String, Object> resource, String scope, String owner, ArtResourceAccess.Actor actor,
                         Runnable writeDirectory) {
-        if (ArtResourceBindingManifest.FORMAT.equals(resource.get("content_format"))) throw ServiceException.of(SCOPE_CHANGE_FORBIDDEN);
+        if (ArtResourceBindingManifest.isSharedFormat(resource.get("content_format"))) throw ServiceException.of(SCOPE_CHANGE_FORBIDDEN);
         long revision = ((Number) resource.get("current_revision")).longValue();
         if (revision < 1 || revision == Long.MAX_VALUE) throw ServiceException.of(REVISION_CONFLICT);
         Object id = resource.get("id");

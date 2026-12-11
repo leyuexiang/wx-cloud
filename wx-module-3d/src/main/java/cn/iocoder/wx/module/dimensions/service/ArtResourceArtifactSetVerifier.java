@@ -10,22 +10,46 @@ import java.util.*;
 /** 多入口美术产物的纯合同校验；不分配资源 ID、不鉴权、不写库或激活当前内容。 */
 public final class ArtResourceArtifactSetVerifier {
     public static final int MAX_METADATA = 4 * 1024 * 1024;
+    public static final String BAKED_SCENE_FORMAT = "unity.baked-scene-prefab.v1";
+    public static final String BAKED_SCENE_DEPENDENCIES = "baked-scene-dependencies.json";
     private static final Map<String,String> KINDS = Map.of("Model","MODEL","Scene","SCENE","Sprite","SPRITE",
             "Texture","TEXTURE","Material","MATERIAL","LightingManifest","LIGHTING");
     private final ArtResourceManifestVerifier json = new ArtResourceManifestVerifier();
     private static final ObjectMapper CANONICAL_JSON = new ObjectMapper();
     @FunctionalInterface public interface MetadataReader { byte[] read(String path, int maximumBytes); }
-    public record Entry(String sourceKey,String kind,String packId,String assetName,String sceneNodesPath) {}
+    public record Entry(String sourceKey,String kind,String packId,String assetName,String sceneNodesPath,String bakedSceneDependenciesPath) {
+        public Entry(String sourceKey,String kind,String packId,String assetName,String sceneNodesPath) {
+            this(sourceKey,kind,packId,assetName,sceneNodesPath,null);
+        }
+    }
+    public record ModelPin(String modelGuid, String resourceId, String revision, String contentHash,
+                           String manifestSha256, List<String> packPaths) {
+        public ModelPin { packPaths = List.copyOf(packPaths); }
+    }
     public record Verified(String contentHash,String platform,String sourceNamespace,Map<String,Entry> entries,
-                           List<ArtResourceManifestVerifier.FileSpec> files,long totalBytes) {
+                           List<ArtResourceManifestVerifier.FileSpec> files,long totalBytes,List<ModelPin> modelPins) {
+        public Verified(String contentHash,String platform,String sourceNamespace,Map<String,Entry> entries,
+                        List<ArtResourceManifestVerifier.FileSpec> files,long totalBytes) {
+            this(contentHash,platform,sourceNamespace,entries,files,totalBytes,List.of());
+        }
         public int entryCount() { return entries.size(); }
         public int fileCount() { return files.size(); }
     }
 
     public Verified verify(byte[] bytes, MetadataReader reader) {
+        return verify(bytes, reader, false);
+    }
+
+    /** 候选快照核验入口。正式发布还需在资源事务中校验并保留全部固定的模型修订。 */
+    public Verified verifyBakedSceneCandidate(byte[] bytes, MetadataReader reader) {
+        return verify(bytes, reader, true);
+    }
+
+    private Verified verify(byte[] bytes, MetadataReader reader, boolean bakedScene) {
         JsonNode root=parse(bytes);
         fields(root,"schemaVersion sourceNamespace contentFormat platform unityVersion appCompatibility releaseManifestPath catalogPath packManifestPath nativeManifestPath entries files contentHash");
-        if(!text(root,"schemaVersion").equals("wx.artifact-set.v1") || !text(root,"contentFormat").equals("unity.assetbundle.v1")) fail();
+        String format = bakedScene ? BAKED_SCENE_FORMAT : "unity.assetbundle.v1";
+        if(!text(root,"schemaVersion").equals("wx.artifact-set.v1") || !text(root,"contentFormat").equals(format)) fail();
         String platform=text(root,"platform"),space=text(root,"sourceNamespace");
         if(!Set.of("WebGL","StandaloneWindows64").contains(platform) || space.length()>128 || !space.matches("[A-Za-z0-9_./-]+")) fail();
         ArtResourceManifestVerifier.requirePath(space);
@@ -79,30 +103,101 @@ public final class ArtResourceArtifactSetVerifier {
             ArtResourceManifestVerifier.requirePath(key);
             if(rows.putIfAbsent(key,row)!=null || !packs.containsKey(id) || !assets.get(id).contains(name) ||
                     !name.equals(text(row,"assetPath")) || !locations.add(id+"\n"+name) ||
-                    !strings(row,"dependencies",false).equals(deps.get(id)) || !KINDS.containsKey(text(row,"kind"))) fail();
+                    !strings(row,"dependencies",false).equals(deps.get(id)) ||
+                    (bakedScene ? !text(row,"kind").equals("BakedScene") : !KINDS.containsKey(text(row,"kind")))) fail();
             text(row,"resourceVersion");
         }
         List<JsonNode> entries=array(root,"entries");previous=null;Map<String,Entry> checkedEntries=new LinkedHashMap<>();
-        if(entries.size()!=rows.size()) fail();
+        List<ModelPin> modelPins=List.of();
+        if(entries.size()!=rows.size() || bakedScene && entries.size()!=1) fail();
         for(JsonNode entry:entries) {
             String key=text(entry,"sourceKey");JsonNode row=rows.get(key);
             if(row==null || previous!=null && previous.compareTo(key)>=0) fail();
             boolean scene=text(entry,"kind").equals("SCENE");
-            fields(entry,"sourceKey kind packId assetName"+(scene?" sceneNodesPath":""));
-            if(!text(entry,"kind").equals(KINDS.get(text(row,"kind"))) || !text(entry,"packId").equals(text(row,"packId")) ||
+            String sceneMetadata = bakedScene ? "bakedSceneDependenciesPath" : "sceneNodesPath";
+            fields(entry,"sourceKey kind packId assetName"+(scene?" "+sceneMetadata:""));
+            if(!text(entry,"kind").equals(bakedScene ? "SCENE" : KINDS.get(text(row,"kind"))) || !text(entry,"packId").equals(text(row,"packId")) ||
                     !text(entry,"assetName").equals(text(row,"assetName"))) fail();
             if(scene) {
-                String path=text(entry,"sceneNodesPath");
-                if(!expected.add(path) || text(entry,"assetName").length()>150 || !ArtResourceManifestVerifier.scenePath(text(entry,"assetName")) ||
-                        assets.get(text(entry,"packId")).stream().anyMatch(asset->!asset.toLowerCase(Locale.ROOT).endsWith(".unity"))) fail();
-                sceneNodes(metadata(path,files,reader),text(entry,"assetName"));
+                String path=text(entry,sceneMetadata), name=text(entry,"assetName"), packId=text(entry,"packId");
+                if(!expected.add(path) || name.length()>150) fail();
+                if(bakedScene) {
+                    if(!path.equals(BAKED_SCENE_DEPENDENCIES) || !name.startsWith("Assets/") || !name.endsWith("/baked-scene.asset")) fail();
+                    ArtResourceManifestVerifier.requirePath(name);
+                    if(!assets.get(packId).equals(Set.of(name,name.substring(0,name.lastIndexOf('/')+1)+"scene.prefab"))) fail();
+                    Set<String> modelPackages=new HashSet<>();
+                    deps.get(packId).forEach(id->modelPackages.add(text(packs.get(id),"file")));
+                    modelPins=bakedSceneDependencies(metadata(path,files,reader),key,modelPackages);
+                } else {
+                    if(!ArtResourceManifestVerifier.scenePath(name) ||
+                            assets.get(packId).stream().anyMatch(asset->!asset.toLowerCase(Locale.ROOT).endsWith(".unity"))) fail();
+                    sceneNodes(metadata(path,files,reader),name);
+                }
             }
-            checkedEntries.put(key,new Entry(key,text(entry,"kind"),text(entry,"packId"),text(entry,"assetName"),scene?text(entry,"sceneNodesPath"):null));
+            checkedEntries.put(key,new Entry(key,text(entry,"kind"),text(entry,"packId"),text(entry,"assetName"),
+                    scene && !bakedScene ? text(entry,sceneMetadata) : null,
+                    scene && bakedScene ? text(entry,sceneMetadata) : null));
             previous=key;
         }
         if(!expected.equals(files.keySet())) fail();
         // 返回独立的不可变描述，后续存储和绑定不能再读取被外部改写的原始 JsonNode。
-        return new Verified(text(root,"contentHash"),platform,space,Collections.unmodifiableMap(checkedEntries),List.copyOf(declarations),total);
+        return new Verified(text(root,"contentHash"),platform,space,Collections.unmodifiableMap(checkedEntries),List.copyOf(declarations),total,modelPins);
+    }
+
+    private List<ModelPin> bakedSceneDependencies(JsonNode node, String sourceKey, Set<String> dependencyPackages) {
+        fields(node,"schemaVersion sourceKey models");
+        if(!text(node,"schemaVersion").equals("wx.baked-scene-dependencies.v1") || !text(node,"sourceKey").equals(sourceKey) ||
+                !sourceKey.matches("scene/[0-9a-f]{32}") || sourceKey.equals("scene/"+"0".repeat(32)) ||
+                !node.path("models").isArray() || node.path("models").size()>256) fail();
+        String atlas="baked-lightmaps/"+sourceKey.substring(6);
+        Map<String,String> modelPackages=new HashMap<>();
+        boolean foundAtlas=false;
+        for (String path : dependencyPackages) {
+            if (!path.matches("content/[0-9a-f]{64}/.+")) fail();
+            String logical=path.substring(73);
+            if (logical.equals(atlas) && !foundAtlas) foundAtlas=true;
+            else if (logical.matches("model-deps/[0-9a-f]{32}") && !logical.endsWith("0".repeat(32)))
+                modelPackages.put(path,logical.substring(11));
+            else if (logical.matches("model-shared/[0-9a-f]{24}")) modelPackages.put(path,null);
+            else fail();
+        }
+        if (!foundAtlas) fail();
+        Set<String> covered=new HashSet<>();
+        String previousGuid=null;
+        List<ModelPin> pins=new ArrayList<>();
+        for(JsonNode model:node.path("models")) {
+            fields(model,"modelGuid resourceId revision contentHash manifestSha256 modelPackPaths");
+            String guid=text(model,"modelGuid");
+            if(!guid.matches("[0-9a-f]{32}") || guid.equals("0".repeat(32)) || previousGuid!=null && previousGuid.compareTo(guid)>=0 ||
+                    !ArtResourceManifestVerifier.digest(text(model,"contentHash")) ||
+                    !ArtResourceManifestVerifier.digest(text(model,"manifestSha256"))) fail();
+            String resourceId=text(model,"resourceId"), revision=text(model,"revision");
+            bakedPositive(resourceId);
+            bakedPositive(revision);
+            JsonNode paths=model.path("modelPackPaths");
+            if(!paths.isArray() || paths.isEmpty() || paths.size()>4096) fail();
+            String previousPath=null;
+            List<String> modelPaths=new ArrayList<>();
+            for(JsonNode value:paths) {
+                if(!value.isTextual()) fail();
+                String path=value.asText();
+                ArtResourceManifestVerifier.requirePath(path);
+                if(!modelPackages.containsKey(path) || previousPath!=null && previousPath.compareTo(path)>=0 ||
+                        modelPackages.get(path)!=null && !modelPackages.get(path).equals(guid)) fail();
+                covered.add(path);
+                modelPaths.add(path);
+                previousPath=path;
+            }
+            pins.add(new ModelPin(guid,resourceId,revision,text(model,"contentHash"),text(model,"manifestSha256"),modelPaths));
+            previousGuid=guid;
+        }
+        if (!covered.equals(modelPackages.keySet())) fail();
+        return List.copyOf(pins);
+    }
+
+    private static void bakedPositive(String value) {
+        try { if(!value.matches("[1-9][0-9]{0,18}") || Long.parseLong(value)<1) fail(); }
+        catch(NumberFormatException ignored) { fail(); }
     }
 
     /** 与 C# 递归属性排序和字符串字段序列化一致；入口及文件数组顺序由合同显式约束。 */
