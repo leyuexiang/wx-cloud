@@ -13,6 +13,7 @@ import static org.mockito.Mockito.*;
 
 /** 使用真实SQL执行验证范围过滤和幂等回滚；生产DDL另有MySQL演练证据。 */
 class ArtResourceServiceTest {
+    private static final String SHARED_ID = "bb368685-504e-48e8-834e-58f9f79f31ed";
     private ArtResourceService service;private ArtResourceAccess access;private JdbcTemplate db;private ObjectMapper json=new ObjectMapper();
     private ArtResourceObjectStore store;private ArtResourceDownloadSigner signer;
     private cn.iocoder.wx.framework.security.core.service.SecurityFrameworkService security;
@@ -34,6 +35,9 @@ class ArtResourceServiceTest {
         when(security.hasPermission(anyString())).thenReturn(true);
         when(access.unityModelScope(any())).thenReturn("TENANT_SHARED");
         ReflectionTestUtils.setField(service, "security", security);
+        // 绑定回归聚焦模型操作；共享包本身的登记和归属由包服务测试独立验证。
+        ReflectionTestUtils.setField(service, "packages", mock(ArtResourcePackageService.class));
+        ReflectionTestUtils.setField(service, "modelWriter", mock(Dim3dModelWriteService.class));
         db.execute("CREATE UNIQUE INDEX test_unity_binding ON wx_3d_resource(resource_scope,tenant_id,unity_project_key,unity_resource_id)");
         db.execute("CREATE TABLE wx_3d_model(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),resource_belong VARCHAR(16),data_user_id BIGINT,create_by BIGINT,del_flag CHAR DEFAULT '0')");
         db.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,operation_type VARCHAR(16),resource_scope VARCHAR(20),tenant_id VARCHAR(20),operator_id BIGINT,request_hash VARCHAR(64),expected_revision BIGINT,committed_revision BIGINT,status VARCHAR(16) DEFAULT 'UPLOADING',storage_prefix VARCHAR(512),candidate_descriptor VARCHAR(4096),after_snapshot CLOB,expires_at TIMESTAMP,error_code VARCHAR(64))");
@@ -174,8 +178,17 @@ class ArtResourceServiceTest {
     private com.fasterxml.jackson.databind.node.ObjectNode unityCreate() throws Exception {
         var body = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(create());
         body.remove("resourceScope");
-        return body.put("unityProjectKey", "test-project").put("unityResourceId", "23")
-                .put("unityPrefabGuid", "a".repeat(32));
+        body.put("sharedPackageId", SHARED_ID).put("sharedPackagePath", "car.bundle")
+                .putObject("modelData").put("modelName", "汽车模板").put("category", "vehicle").put("assetName", "car");
+        return body.put("unityProjectKey", "test-project").put("unityResourceId", "23").put("unityPrefabGuid", "a".repeat(32));
+    }
+
+    /** 旧工作台的逐模型上传请求不得绕过共享包登记进入资源事务。 */
+    @Test void oldUnityRequestCannotStartAnOperation() throws Exception {
+        var body = unityCreate();
+        body.remove(List.of("sharedPackageId", "sharedPackagePath", "modelData"));
+        assertEquals(400, assertThrows(ServiceException.class, () -> service.createUnity(body)).getCode());
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM wx_3d_resource_operation", Integer.class));
     }
 
     @Test void sameIdDifferentPayloadRejected()throws Exception{service.create(json.readTree(create()));assertThrows(ServiceException.class,()->service.create(json.readTree(create().replace("汽车模板","另一汽车"))));}

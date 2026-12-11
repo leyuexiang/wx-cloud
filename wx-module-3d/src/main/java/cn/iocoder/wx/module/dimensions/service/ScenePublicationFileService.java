@@ -82,14 +82,22 @@ public class ScenePublicationFileService {
         JsonNode snapshot = binding(row, grant.tenant());
         String prefix = snapshot.path("storage_prefix").asText(), manifest = snapshot.path("manifest_path").asText();
         var files = resources.verifiedSnapshotFiles(snapshot, row.get("resource_id").toString(), row.get("content_hash").toString(), prefix, manifest);
+        // 固定修订的逻辑包路径解析到包表中的对象。其他清单成员继续从该修订的冻结目录读取。
+        String objectPath = path;
         if (!path.equals(manifest)) {
             var member = files.stream().filter(file -> file.path().equals(path)).findFirst()
                     .orElseThrow(() -> new ServiceException(404, "文件不属于发布资源清单"));
+            var shared = resources.sharedPackageForPath(snapshot, path, files);
+            if (shared != null) {
+                prefix = shared.prefix();
+                objectPath = shared.objectPath();
+                member = new ArtResourceManifestVerifier.FileSpec(objectPath, member.size(), member.sha256());
+            }
             store.verifyAvailable(prefix, member);
         }
         var current = tickets.authorizeResources(token);
         if (!current.equals(grant)) throw new ServiceException(401, "访问票据已失效");
-        var signed = signer.signUntil(prefix, path, current.expiresAt());
+        var signed = signer.signUntil(prefix, objectPath, current.expiresAt());
         return Map.of("fileUrl", signed.get("manifestUrl"), "downloadExpiresAt", signed.get("downloadExpiresAt"));
     }
 

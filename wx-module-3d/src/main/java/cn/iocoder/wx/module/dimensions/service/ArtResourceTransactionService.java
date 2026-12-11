@@ -24,11 +24,12 @@ public class ArtResourceTransactionService {
     @Resource private ArtResourceObjectStore store;
     @Resource private ArtResourceManifestVerifier verifier;
     @Resource private ArtResourceClosureVerifier closure;
+    @Resource private ArtResourcePackageService packages;
     @Resource private ObjectMapper json;
     @Resource private PlatformTransactionManager transactions;
     @Resource private Dim3dImageResourceService images;
     private static final String VISIBLE=" ((resource_scope='GLOBAL_SYSTEM' AND tenant_id='0') OR (resource_scope='TENANT_SHARED' AND tenant_id=?)) ";
-    private static final List<String> POINTER=List.of("storage_prefix","manifest_path","manifest_sha256","content_hash","content_format","platform","app_compatibility","content_state","del_flag");
+    private static final List<String> POINTER=List.of("storage_prefix","manifest_path","manifest_sha256","content_hash","content_format","platform","app_compatibility","shared_package_id","shared_package_path","content_state","del_flag");
     private static final List<String> DIRECTORIES=List.of("wx_3d_model","wx_3d_icon","wx_3d_template");
     private static final Set<String> FILE_COMMIT_FIELDS = Set.of("manifestPath", "manifestSha256", "contentHash",
             "contentFormat", "platform", "appCompatibility");
@@ -38,7 +39,8 @@ public class ArtResourceTransactionService {
 
     public Map<String,Object> uploadTargets(String operation,JsonNode body){
         var actor=access.actor();
-        exact(body,Set.of("files"));JsonNode rows=body.get("files");
+        boolean declaresSharedPackage = body != null && body.has("sharedPackagePath");
+        exact(body, declaresSharedPackage ? Set.of("files","sharedPackagePath") : Set.of("files"));JsonNode rows=body.get("files");
         if(!rows.isArray()||rows.isEmpty()||rows.size()>4096)bad();
         TreeMap<String,JsonNode> sorted=new TreeMap<>();long total=0;
         for(JsonNode row:rows){
@@ -49,16 +51,38 @@ public class ArtResourceTransactionService {
             total+=size;if(total>ArtResourceManifestVerifier.MAX_CLOSURE_BYTES+ArtResourceManifestVerifier.MAX_MANIFEST_BYTES)bad();
         }
         ArrayNode plan=json.createArrayNode();sorted.values().forEach(plan::add);
+        String sharedPath = declaresSharedPackage ? text(body,"sharedPackagePath",512) : null;
         String prefix=tx(()->{
             var op=operation(operation,actor,true);live(op);
             if(!Set.of("CREATE","REPLACE").contains(op.get("operation_type"))||!Set.of("UPLOADING","FAILED").contains(op.get("status")))throw ServiceException.of(INVALID_OPERATION_STATE);
             ObjectNode state=state(op);
+            if (state.has("sharedPackageId")) {
+                if (!declaresSharedPackage || !sharedPath.equals(state.path("sharedPackagePath").asText())) bad();
+                var shared = packages.requireReady(text(state,"sharedPackageId",36), (String)op.get("resource_scope"),
+                        (String)op.get("tenant_id"), text(state,"unityProjectKey",64));
+                var packageFile = sorted.get(sharedPath);
+                if (packageFile == null || packageFile.path("size").asLong(-1) != shared.size()
+                        || !shared.sha256().equals(packageFile.path("sha256").asText())) throw ServiceException.of(CHECKSUM_MISMATCH);
+            } else if (declaresSharedPackage) {
+                throw ServiceException.of(INVALID_OPERATION_STATE);
+            }
+            // Unity 模型的新操作必须提供共享包路径；旧版逐模型包上传正文不再进入新合同。
+            if(state.has("unityProjectKey")&&!state.hasNonNull("sharedPackageId"))
+                throw ServiceException.of(INVALID_OPERATION_STATE);
             if(state.has("filePlan")&&!state.get("filePlan").equals(plan))throw ServiceException.of(IDEMPOTENCY_CONFLICT);
-            state.set("filePlan",plan);save(operation,state);
+            if (state.has("sharedPackagePath") && !Objects.equals(state.path("sharedPackagePath").asText(), sharedPath))
+                throw ServiceException.of(IDEMPOTENCY_CONFLICT);
+            state.set("filePlan",plan);
+            if (declaresSharedPackage) state.put("sharedPackagePath",sharedPath);
+            save(operation,state);
             return staging(op);
         });
         List<Map<String,Object>> targets=new ArrayList<>();
-        for(JsonNode row:plan)targets.add(Map.of("path",row.get("path").asText(),"url",signer.sign(prefix,row.get("path").asText()),"method","PUT","requiredHeaders",Map.of("Content-Type","application/octet-stream")));
+        for(JsonNode row:plan) {
+            String path=row.get("path").asText();
+            if (declaresSharedPackage && sharedPath.equals(path)) targets.add(Map.of("path",path,"reused",true));
+            else targets.add(Map.of("path",path,"url",signer.sign(prefix,path),"method","PUT","requiredHeaders",Map.of("Content-Type","application/octet-stream")));
+        }
         return Map.of("operationId",operation,"expiresAt",Instant.now().plusSeconds(300).toString(),"targets",targets);
     }
     public Map<String,Object> commit(String operation,JsonNode body){
@@ -127,12 +151,32 @@ public class ArtResourceTransactionService {
             var file=expected.get(row.get("path").asText());
             if(file==null||file.size()!=row.get("size").asLong()||!file.sha256().equals(row.get("sha256").asText()))throw ServiceException.of(INVALID_CLOSURE);
         }
+        ArtResourcePackageService.SharedPackage shared=null;
+        String sharedPath=null;
+        if(state.hasNonNull("sharedPackageId")){
+            sharedPath=text(state,"sharedPackagePath",512);
+            ArtResourceManifestVerifier.requirePath(sharedPath);
+            shared=packages.requireReady(text(state,"sharedPackageId",36),(String)op.get("resource_scope"),
+                    (String)op.get("tenant_id"),text(state,"unityProjectKey",64));
+            var packageFile=expected.get(sharedPath);
+            if(!sharedPath.equals(checked.entry().get("packagePath"))||packageFile==null||
+                    packageFile.size()!=shared.size()||!packageFile.sha256().equals(shared.sha256())||
+                    !"WebGL".equals(shared.platform())||!checked.compatibility().equals(shared.compatibility()))
+                throw ServiceException.of(CHECKSUM_MISMATCH);
+            // 包登记时已核对完整摘要。每个模型提交只复核冻结对象可读和长度，包格式由闭包校验确认。
+            store.verifyAvailable(shared.prefix(),
+                    new ArtResourceManifestVerifier.FileSpec(shared.objectPath(), shared.size(), shared.sha256()));
+        }else if(state.has("sharedPackagePath")||state.has("unityProjectKey")){
+            throw ServiceException.of(INVALID_OPERATION_STATE);
+        }
         String frozen=op.get("storage_prefix")+"frozen/"+op.get("attempt")+"/";
-        store.freeze(stage,frozen,List.copyOf(expected.values()));
+        List<ArtResourceManifestVerifier.FileSpec> ownedFiles=new ArrayList<>(expected.size());
+        for(var file:expected.values())if(shared==null||!file.path().equals(sharedPath))ownedFiles.add(file);
+        store.freeze(stage,frozen,ownedFiles);
         // 检查冻结后的JSON关联，不能依赖可能仍可写入的暂存清单。
-        if (state.has("unityProjectKey")) closure.verify(frozen, checked, state);
+        if (state.has("unityProjectKey")) closure.verify(frozen, checked, state, shared);
         else closure.verify(frozen, checked);
-        Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format","unity.assetbundle.v1");pointer.put("platform","WebGL");pointer.put("app_compatibility",checked.compatibility());pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
+        Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format","unity.assetbundle.v1");pointer.put("platform","WebGL");pointer.put("app_compatibility",checked.compatibility());pointer.put("shared_package_id",shared==null?null:shared.id());pointer.put("shared_package_path",sharedPath);pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
     }
     private Map<String,Object> restore(Map<String,Object> op,ObjectNode state,ArtResourceAccess.Actor actor){
         var rows=jdbc.queryForList("SELECT before_snapshot,after_snapshot,operation_type FROM wx_3d_resource_operation WHERE id=? AND resource_id=? AND status='COMMITTED' AND "+VISIBLE,text(state,"snapshotOperationId"),op.get("resource_id"),Long.toString(actor.tenant()));
@@ -141,9 +185,27 @@ public class ArtResourceTransactionService {
         JsonNode resource=snapshot.get("resource");if(resource==null||!"READY".equals(resource.path("content_state").asText()))throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
         String prefix=text(resource,"storage_prefix"),path=text(resource,"manifest_path");
         byte[] bytes=store.readManifest(prefix,path);var checked=verifier.verify(bytes,op.get("resource_id").toString(),text(resource,"manifest_sha256"),path);
-        for(var file:checked.files())store.verifyObject(ArtResourceObjectStore.objectKey(prefix,file.path()),file);
-        closure.verify(prefix,checked);
-        Map<String,Object> result=new HashMap<>();for(String key:POINTER)result.put(key,resource.path(key).asText());result.put("del_flag","0");result.put("directories",snapshot.path("directories"));return result;
+        ArtResourcePackageService.SharedPackage shared = null;
+        String sharedId = resource.hasNonNull("shared_package_id") ? resource.path("shared_package_id").asText() : null;
+        String sharedPath = resource.hasNonNull("shared_package_path") ? resource.path("shared_package_path").asText() : null;
+        for(var file:checked.files()) {
+            if (sharedId != null && file.path().equals(sharedPath)) {
+                shared = packages.requireReady(sharedId, resource.path("resource_scope").asText(),
+                        resource.path("tenant_id").asText(), resource.path("unity_project_key").asText());
+                if (file.size() != shared.size() || !file.sha256().equals(shared.sha256())) throw ServiceException.of(CHECKSUM_MISMATCH);
+                store.verifyObject(ArtResourceObjectStore.objectKey(shared.prefix(), shared.objectPath()),
+                        new ArtResourceManifestVerifier.FileSpec(shared.objectPath(), shared.size(), shared.sha256()));
+            } else {
+                store.verifyObject(ArtResourceObjectStore.objectKey(prefix,file.path()),file);
+            }
+        }
+        JsonNode binding = null;
+        if (resource.hasNonNull("unity_project_key")) binding = json.createObjectNode()
+                .put("unityProjectKey",resource.path("unity_project_key").asText())
+                .put("unityResourceId",resource.path("unity_resource_id").asText())
+                .put("unityPrefabGuid",resource.path("unity_prefab_guid").asText());
+        closure.verify(prefix,checked,binding,shared);
+        Map<String,Object> result=new HashMap<>();for(String key:POINTER)result.put(key,resource.hasNonNull(key)?resource.path(key).asText():null);result.put("del_flag","0");result.put("directories",snapshot.path("directories"));return result;
     }
     private boolean finish(String operation,ArtResourceAccess.Actor actor,Map<String,Object> reserved,Map<String,Object> pointer){
         var resourceRows=jdbc.queryForList("SELECT * FROM wx_3d_resource WHERE id=? AND "+VISIBLE+" FOR UPDATE",reserved.get("resource_id"),Long.toString(actor.tenant()));
@@ -172,9 +234,9 @@ public class ArtResourceTransactionService {
             jdbc.update("UPDATE wx_3d_resource SET del_flag='1',current_revision=?,current_operation_id=?,update_by=? WHERE id=?",revision+1,operation,actor.user(),resource.get("id"));
             for(String table:DIRECTORIES)jdbc.update("UPDATE "+table+" SET del_flag='1',status='OFFLINE' WHERE resource_id=? AND tenant_id=?",resource.get("id"),resource.get("tenant_id"));
         }else{
-             if (reserved.get("coverImageId") instanceof Long coverImageId) {
-                 bindReplacementCover(resource, actor, coverImageId);
-             }
+            ObjectNode committedState=state(op);
+            if("REPLACE".equals(type)&&(committedState.has("modelData")||reserved.get("coverImageId") instanceof Long))
+                updateUnityReplacementDirectory(resource,actor,committedState.get("modelData"),reserved.get("coverImageId"));
             writePointer(resource.get("id"),operation,actor.user(),revision+1,pointer);
             if(type.equals("RESTORE")&&pointer.get("directories") instanceof JsonNode directories)for(String table:DIRECTORIES)for(JsonNode row:directories.path(table))
                 jdbc.update("UPDATE "+table+" SET del_flag=?,status=? WHERE id=? AND resource_id=? AND tenant_id=?",row.path("del_flag").asText(),row.path("status").asText(),row.path("id").asText(),resource.get("id"),resource.get("tenant_id"));
@@ -183,8 +245,9 @@ public class ArtResourceTransactionService {
         return true;
     }
 
-    /** 资源锁和期望修订已通过。按原归属锁定唯一目录，封面与模型指针、回执一起提交。 */
-    private void bindReplacementCover(Map<String, Object> resource, ArtResourceAccess.Actor actor, long coverImageId) {
+    /** 资源锁和期望修订已通过。名称、分类和封面沿用同一资源事务提交，失败时旧目录与旧修订一并保留。 */
+    private void updateUnityReplacementDirectory(Map<String, Object> resource, ArtResourceAccess.Actor actor,
+                                                 JsonNode modelData, Object coverValue) {
         String belong = "GLOBAL_SYSTEM".equals(resource.get("resource_scope")) ? "SYSTEM" : "MINE";
         var directories = jdbc.queryForList("""
                 SELECT id,cover_image_id FROM wx_3d_model
@@ -193,11 +256,22 @@ public class ArtResourceTransactionService {
                 """, resource.get("id"), resource.get("tenant_id"), belong);
         if (directories.size() != 1) throw ServiceException.of(UNITY_BINDING_UNAVAILABLE);
         var directory = directories.get(0);
-        // 沿用模型编辑的上传者、图片格式及权限检查，仅原目录已引用的同一编号可按保留封面处理。
-        boolean retained = directory.get("cover_image_id") instanceof Number previous && previous.longValue() == coverImageId;
-        images.bindModelCover(coverImageId, actor, belong, retained);
-        jdbc.update("UPDATE wx_3d_model SET cover_image_id=?,update_by=?,update_time=CURRENT_TIMESTAMP WHERE id=?",
-                coverImageId, actor.user(), directory.get("id"));
+        Long coverImageId=coverValue instanceof Long value?value:null;
+        if(coverImageId!=null){
+            // 沿用模型编辑的上传者、图片格式及权限检查；原编号可作为保留封面幂等重放。
+            boolean retained=directory.get("cover_image_id") instanceof Number previous&&previous.longValue()==coverImageId;
+            images.bindModelCover(coverImageId,actor,belong,retained);
+        }
+        if(modelData!=null&&coverImageId!=null){
+            jdbc.update("UPDATE wx_3d_model SET model_name=?,category=?,cover_image_id=?,update_by=?,update_time=CURRENT_TIMESTAMP WHERE id=?",
+                    modelData.path("modelName").asText(),modelData.path("category").asText(),coverImageId,actor.user(),directory.get("id"));
+        }else if(modelData!=null){
+            jdbc.update("UPDATE wx_3d_model SET model_name=?,category=?,update_by=?,update_time=CURRENT_TIMESTAMP WHERE id=?",
+                    modelData.path("modelName").asText(),modelData.path("category").asText(),actor.user(),directory.get("id"));
+        }else if(coverImageId!=null){
+            jdbc.update("UPDATE wx_3d_model SET cover_image_id=?,update_by=?,update_time=CURRENT_TIMESTAMP WHERE id=?",
+                    coverImageId,actor.user(),directory.get("id"));
+        }
     }
 
     /** 由模型执行器在持有资源、操作及导入任务锁的事务中调用。 */
@@ -343,9 +417,10 @@ public class ArtResourceTransactionService {
     }
 
     private void writePointer(Object resourceId,String operation,long operator,long revision,Map<String,Object> pointer) {
-        jdbc.update("UPDATE wx_3d_resource SET storage_prefix=?,manifest_path=?,manifest_sha256=?,content_hash=?,content_format=?,platform=?,app_compatibility=?,content_state='READY',del_flag='0',current_revision=?,current_operation_id=?,update_by=? WHERE id=?",
+        jdbc.update("UPDATE wx_3d_resource SET storage_prefix=?,manifest_path=?,manifest_sha256=?,content_hash=?,content_format=?,platform=?,app_compatibility=?,shared_package_id=?,shared_package_path=?,content_state='READY',del_flag='0',current_revision=?,current_operation_id=?,update_by=? WHERE id=?",
                 pointer.get("storage_prefix"),pointer.get("manifest_path"),pointer.get("manifest_sha256"),
                 pointer.get("content_hash"),pointer.get("content_format"),pointer.get("platform"),pointer.get("app_compatibility"),
+                pointer.get("shared_package_id"),pointer.get("shared_package_path"),
                 revision,operation,operator,resourceId);
     }
 
@@ -358,7 +433,11 @@ public class ArtResourceTransactionService {
     private ObjectNode snapshot(Map<String,Object> resource){
         ObjectNode root=json.createObjectNode(),entry=json.createObjectNode(),dirs=json.createObjectNode();
         for(String key:POINTER)if(resource.get(key)==null)entry.putNull(key);else entry.put(key,resource.get(key).toString());
-        entry.put("id",resource.get("id").toString());entry.put("current_revision",resource.get("current_revision").toString());root.set("resource",entry);
+        entry.put("id",resource.get("id").toString());entry.put("current_revision",resource.get("current_revision").toString());
+        // 固定快照同时保存授权范围和Unity绑定，恢复历史共享包时不依赖当前指针猜测其来源。
+        for(String key:List.of("resource_scope","tenant_id","unity_project_key","unity_resource_id","unity_prefab_guid"))
+            if(resource.get(key)==null)entry.putNull(key);else entry.put(key,resource.get(key).toString());
+        root.set("resource",entry);
         for(String table:DIRECTORIES){ArrayNode list=json.createArrayNode();for(var row:jdbc.queryForList("SELECT id,del_flag,status FROM "+table+" WHERE resource_id=? AND tenant_id=? ORDER BY id",resource.get("id"),resource.get("tenant_id"))){ObjectNode item=json.createObjectNode();row.forEach((key,value)->item.put(key.toLowerCase(Locale.ROOT),String.valueOf(value)));list.add(item);}dirs.set(table,list);}root.set("directories",dirs);return root;
     }
     private Map<String,Object> operation(String id,ArtResourceAccess.Actor actor,boolean lock){
@@ -375,6 +454,12 @@ public class ArtResourceTransactionService {
     private String write(JsonNode node){try{return json.writeValueAsString(node);}catch(Exception ex){throw ServiceException.of(INVALID_CLOSURE);}}
     private static void live(Map<String,Object> op){Object value=op.get("expires_at");LocalDateTime expiry=value instanceof Timestamp t?t.toLocalDateTime():(LocalDateTime)value;if(!expiry.isAfter(LocalDateTime.now(ZoneOffset.UTC)))throw ServiceException.of(OPERATION_EXPIRED);}
     private static String text(JsonNode node,String key){JsonNode n=node.get(key);if(n==null||!n.isTextual()||n.asText().isBlank())bad();return n.asText();}
+    /** 共享包编号和逻辑路径同时受请求合同长度限制，避免把无效值写入操作记录。 */
+    private static String text(JsonNode node, String key, int maxLength) {
+        String value = text(node, key);
+        if (value.length() > maxLength) bad();
+        return value;
+    }
     private static void exact(JsonNode node,Set<String> fields){if(node==null||!node.isObject()||node.size()!=fields.size())bad();node.fieldNames().forEachRemaining(key->{if(!fields.contains(key))bad();});}
     private static void bad(){throw new ServiceException(400,"资源提交或上传计划格式无效");}
 }

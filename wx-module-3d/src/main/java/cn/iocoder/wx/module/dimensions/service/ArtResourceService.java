@@ -28,6 +28,8 @@ public class ArtResourceService {
     @Resource private ArtResourceObjectStore store;
     @Resource private ArtResourceManifestVerifier verifier;
     @Resource private ModelResourceManifestVerifier modelVerifier;
+    @Resource private ArtResourcePackageService packages;
+    @Resource private Dim3dModelWriteService modelWriter;
     @Resource private ObjectMapper json;
     @Resource private PlatformTransactionManager transactions;
     @Resource private SecurityFrameworkService security;
@@ -70,7 +72,9 @@ public class ArtResourceService {
         var files=verifiedSnapshotFiles(snapshot,id,contentHash,prefix,manifest);
         if(!path.equals(manifest) && files.stream().noneMatch(file->file.path().equals(path)))
             throw ServiceException.of(NOT_VISIBLE);
-        var signed=signer.sign(prefix,path);
+        // 包入口仍以清单中的逻辑路径授权，但签名落到包表保存的唯一对象路径；多条模型资源因此读取同一包文件。
+        var shared=sharedPackageForPath(snapshot,path,files);
+        var signed=shared==null?signer.sign(prefix,path):signer.sign(shared.prefix(),shared.objectPath());
         return Map.of("fileUrl",signed.get("manifestUrl"),"downloadExpiresAt",signed.get("downloadExpiresAt"));
     }
 
@@ -111,7 +115,9 @@ public class ArtResourceService {
                     || !checked.compatibility().equals(snapshot.path("app_compatibility").asText())) {
                 throw ServiceException.of(CHECKSUM_MISMATCH);
             }
-            return new ModelEntry(prefix, checked.entry().get("packagePath"));
+            String packagePath=checked.entry().get("packagePath");
+            var shared=sharedPackageForPath(snapshot,packagePath,checked.files());
+            return shared==null?new ModelEntry(prefix,packagePath):new ModelEntry(shared.prefix(),shared.objectPath());
         }
         var checked = modelVerifier.verify(bytes, id, manifestSha, manifest);
         // 入口、格式、运行平台和兼容标识均以已提交快照为准，失配时拒绝提供路径或下载授权。
@@ -128,6 +134,21 @@ public class ArtResourceService {
         private String relativePath() {
             return prefix + (prefix.endsWith("/") ? "" : "/") + path;
         }
+    }
+
+    /** 只有已提交清单声明的同一逻辑入口可解析到共享对象，并再次比对包表中的不可变摘要。 */
+    ArtResourcePackageService.SharedPackage sharedPackageForPath(JsonNode snapshot, String path,
+            List<ArtResourceManifestVerifier.FileSpec> files) {
+        if(!snapshot.hasNonNull("shared_package_id"))return null;
+        String sharedPath=snapshot.path("shared_package_path").asText();
+        if(sharedPath.isBlank())throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
+        if(!sharedPath.equals(path))return null;
+        var declared=files.stream().filter(file->file.path().equals(path)).findFirst().orElse(null);
+        if(declared==null)throw ServiceException.of(INVALID_CLOSURE);
+        var shared=packages.requireSnapshotPackage(snapshot.path("shared_package_id").asText(),snapshot);
+        if(declared.size()!=shared.size()||!declared.sha256().equals(shared.sha256()))
+            throw ServiceException.of(CHECKSUM_MISMATCH);
+        return shared;
     }
 
     /** 文件读取与目录预览共用同一提交快照检查，不能对未提交版本或失配摘要签发地址。 */
@@ -194,11 +215,33 @@ public class ArtResourceService {
         String type = text(body, "operationType", 16);
         boolean creating = "CREATE".equals(type);
         if (!creating && !"REPLACE".equals(type)) bad();
-        fields(body, creating
+        // 新版 Unity 工作台的所有创建与替换都必须先登记共享包；旧单模型上传正文不再接受。
+        if(!body.hasNonNull("sharedPackageId")||!body.hasNonNull("sharedPackagePath")||!body.hasNonNull("modelData"))bad();
+        var accepted = new HashSet<>(creating
                 ? Set.of("operationId", "operationType", "metadata", "unityProjectKey", "unityResourceId", "unityPrefabGuid")
                 : Set.of("operationId", "operationType", "resourceId", "expectedRevision", "unityProjectKey", "unityResourceId", "unityPrefabGuid"));
+        accepted.addAll(Set.of("sharedPackageId", "sharedPackagePath", "modelData"));
+        fields(body, accepted);
         var binding = new UnityBinding(projectKey(body), unityNumber(body), prefabGuid(body));
         requireUnityOperationPermission(type);
+        String packageId = text(body, "sharedPackageId", 36);
+        String packagePath = text(body, "sharedPackagePath", 512);
+        ArtResourceManifestVerifier.requirePath(packagePath);
+        JsonNode modelData = body.get("modelData");
+        fields(modelData, Set.of("modelName", "category", "assetName"));
+        String modelName = text(modelData, "modelName", 50);
+        String category = text(modelData, "category", 32);
+        String assetName = text(modelData, "assetName", 150);
+        if (modelName.length() < 2) bad();
+        modelWriter.validateUnityCategory(category);
+        if (creating) {
+            JsonNode metadata = body.get("metadata");
+            if (!modelName.equals(text(metadata, "resourceName", 150)) ||
+                    !assetName.equals(text(metadata, "assetName", 150))) bad();
+        }
+        var actor = access.actor();
+        String scope = access.unityModelScope(actor);
+        packages.requireReady(packageId, scope, owner(actor, scope), binding.project());
         return create(body, false, binding);
     }
 
@@ -380,9 +423,15 @@ public class ArtResourceService {
                 else if(jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_resource WHERE id=? AND upload_source='WEB_UPLOAD'",Long.class,resource)!=1)
                     throw ServiceException.of(LEGACY_UNCLASSIFIED);
             }
+            ObjectNode candidate = binding == null ? null : binding.descriptor(json);
+            if (candidate != null && body.has("sharedPackageId")) {
+                candidate.put("sharedPackageId", body.get("sharedPackageId").asText());
+                candidate.put("sharedPackagePath", body.get("sharedPackagePath").asText());
+                candidate.set("modelData", body.get("modelData").deepCopy());
+            }
             jdbc.update("INSERT INTO wx_3d_resource_operation(id,resource_id,operation_type,resource_scope,tenant_id,operator_id,request_hash,expected_revision,storage_prefix,candidate_descriptor,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 operation,resource,type,scope,owner,actor.user(),hash,expected,prefix,
-                binding != null ? binding.descriptor(json).toString()
+                candidate != null ? candidate.toString()
                         : modelImport ? "{\"modelImport\":true}"
                         : type.equals("RESTORE") ? "{\"snapshotOperationId\":\"" + body.get("snapshotOperationId").asText() + "\"}" : null,
                 Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC).plusHours(1)));
@@ -425,6 +474,14 @@ public class ArtResourceService {
                 || !binding.guid().equals(resource.get("unity_prefab_guid"))) {
             throw ServiceException.of(UNITY_BINDING_CONFLICT);
         }
+        if(!state.hasNonNull("sharedPackageId")||!state.hasNonNull("sharedPackagePath")||!state.hasNonNull("modelData"))
+            throw ServiceException.of(INVALID_OPERATION_STATE);
+        String path = text(state, "sharedPackagePath", 512);
+        ArtResourceManifestVerifier.requirePath(path);
+        packages.requireReady(text(state, "sharedPackageId", 36), scope, owner(actor, scope), binding.project());
+        JsonNode modelData = state.get("modelData");
+        fields(modelData, Set.of("modelName", "category", "assetName"));
+        modelWriter.validateUnityCategory(text(modelData, "category", 32));
         if ("REPLACE".equals(type)) requireUnityReplacement(actor, binding, resource.get("id").toString());
     }
 

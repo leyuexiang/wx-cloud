@@ -265,6 +265,13 @@ public class Dim3dModelWriteService {
                 .getCheckedData())) throw invalid("模型分类不存在或已停用");
     }
 
+    /** Unity 替换也写入模型目录分类；复用同一启用字典校验，不信任编辑器本地缓存。 */
+    public void validateUnityCategory(String category) {
+        if (category == null || category.isBlank() || category.length() > 32
+                || !Boolean.TRUE.equals(dictionaries.validateDictDataList("dim3d_model_category", List.of(category))
+                .getCheckedData())) throw invalid("模型分类不存在或已停用");
+    }
+
     private void bindFile(Map<String, Object> file, Dim3dModel body, ArtResourceAccess.Actor actor,
                           boolean retainedCover, Long directoryId, Map<String, Object> previous) {
         if (!managed(file)) {

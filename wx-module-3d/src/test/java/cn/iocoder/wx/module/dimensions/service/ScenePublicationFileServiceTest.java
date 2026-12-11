@@ -17,6 +17,7 @@ import static org.mockito.Mockito.*;
 /** 使用真实绑定 SQL 与清单解析，存储和签名边界替换为受控测试对象。 */
 class ScenePublicationFileServiceTest {
     private ScenePublicationFileService service;
+    private ArtResourcePackageService packages;
     private ScenePublicationTicketService tickets;
     private ArtResourceObjectStore store;
     private ArtResourceDownloadSigner signer;
@@ -59,10 +60,12 @@ class ScenePublicationFileServiceTest {
         when(signer.signUntil(anyString(), anyString(), any())).thenReturn(Map.of("manifestUrl", "https://example.invalid/unit-file", "downloadExpiresAt", grant.expiresAt().toString()));
         access = mock(ArtResourceAccess.class);
         var resources = new ArtResourceService();
+        packages = mock(ArtResourcePackageService.class);
         ReflectionTestUtils.setField(resources, "verifier", parser);
         ReflectionTestUtils.setField(resources, "modelVerifier", new ModelResourceManifestVerifier());
         ReflectionTestUtils.setField(resources, "store", store);
         ReflectionTestUtils.setField(resources, "access", access);
+        ReflectionTestUtils.setField(resources, "packages", packages);
         service = new ScenePublicationFileService();
         ReflectionTestUtils.setField(service, "jdbc", jdbc);
         ReflectionTestUtils.setField(service, "tickets", tickets);
@@ -90,6 +93,26 @@ class ScenePublicationFileServiceTest {
         assertThrows(ServiceException.class, () -> service.file("ticket", "model", "../secret"));
         assertThrows(ServiceException.class, () -> service.file("ticket", "model", "converted.zip"));
         verifyNoInteractions(signer);
+    }
+
+    /** 修订更新后，已发布场景仍从其快照解析共享包，并在原资源目录签发专属清单。 */
+    @Test void historicalSharedPackageUsesItsFrozenObject() throws Exception {
+        String id = "bb368685-504e-48e8-834e-58f9f79f31ed";
+        String prefix = "resources/shared-packages/TENANT_SHARED/2/" + id + "/";
+        var snapshot = new ObjectMapper().readTree(jdbc.queryForObject(
+                "SELECT snapshot_json FROM wx_3d_scene_publication_resource", String.class));
+        var resource = (com.fasterxml.jackson.databind.node.ObjectNode) snapshot.get("resource");
+        resource.put("shared_package_id", id).put("shared_package_path", "models/car").put("unity_project_key", "project");
+        jdbc.update("UPDATE wx_3d_resource_operation SET after_snapshot=?", snapshot.toString());
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET snapshot_json=?", snapshot.toString());
+        when(packages.requireSnapshotPackage(eq(id), any())).thenReturn(new ArtResourcePackageService.SharedPackage(
+                id, "TENANT_SHARED", "2", "project", "WebGL", "test", "a".repeat(64), 1, prefix, "package.ab", "READY"));
+
+        service.file("ticket", "model", "models/car");
+        service.file("ticket", "model", "catalog.json");
+        verify(signer).signUntil(prefix, "package.ab", grant.expiresAt());
+        verify(signer).signUntil("resources/old/", "catalog.json", grant.expiresAt());
+        verify(store).verifyAvailable(eq(prefix), argThat(file -> file.path().equals("package.ab") && file.size() == 1));
     }
 
     @Test void unavailableOrChangedBindingIsRejected() {
