@@ -113,7 +113,7 @@ public class DictDataTypeControllerTest extends BaseDbUnitTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"dim3d_model_category", "dim3d_scene_category", "dim3d_access_mode",
-            "dim3d_template_industry", "dim3d_template_exhibition", "dim3d_template_category"})
+            "dim3d_template_industry", "dim3d_template_exhibition", "dim3d_template_lighting", "dim3d_template_category"})
     public void shouldReadOtherCurrentFrontendDictionaries(String type) throws Exception {
         // 当前前端的其他字典共用此路径，不能为图标分类增加硬编码专用分支。
         dictDataMapper.insert(item(1, type, "BUSINESS_VALUE", "业务名称", 1, 0));

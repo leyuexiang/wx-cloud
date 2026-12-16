@@ -925,6 +925,33 @@ class Dim3dSceneServiceTest {
         assertEquals("",service.templateInfo(id,false).get("category"));
     }
 
+    /** 隔离资源文件核验，使用实际模板唯一索引和事务检查首发、同名新任务及旧来源碰撞。 */
+    @Test void lightingTasksOnlyCreateIndependentTemplates() {
+        var dependencies=mock(ScenePublicationDependencyService.class);
+        Dim3dSceneService target=org.springframework.test.util.AopTestUtils.getUltimateTargetObject(service);
+        ReflectionTestUtils.setField(target,"lightingDependencies",dependencies);
+        var tx=new org.springframework.transaction.support.TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        java.util.function.Consumer<String> publish=source -> tx.executeWithoutResult(status -> {
+            var deps=json.createObjectNode();
+            deps.putObject("lightingTemplate").put("lightingResourceKey","scene-lighting/test").putObject("platformManifests");
+            String web=UUID.randomUUID().toString();
+            var platforms=json.createObjectNode().put("WebGL",web);
+            var pin=new ScenePublicationDependencyService.Pin("scene-lighting/test",1,1,"hash","manifest",web,"GLOBAL_SYSTEM","0","{}","WebGL");
+            when(dependencies.lightingPins(deps,2L,null)).thenReturn(List.of(pin));
+            ReflectionTestUtils.invokeMethod(target,"persistLighting",access.actor(),UUID.randomUUID().toString(),"a".repeat(64),
+                    platforms,source,"园区日景","","OUTDOOR_DAY",new java.util.ArrayList<>(List.of("{}","{}","{}","{}")),
+                    deps,java.util.Set.of(pin.key()),new LightingSourceVerifier.ModelProof(Map.of(),Map.of()));
+        });
+        try (var ignored=mockStatic(LightingSourceVerifier.class)) {
+            publish.accept("lighting/a");
+            publish.accept("lighting/b");
+            assertThrows(org.springframework.dao.DuplicateKeyException.class,()->publish.accept("lighting/a"));
+        }
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(DISTINCT template_scene_id) FROM wx_3d_scene_template WHERE current_version_no=1 AND category='OUTDOOR_DAY'",Integer.class));
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_scene",Integer.class));
+        assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_lighting_operation",Integer.class));
+    }
+
     /** 持久化的成功回执应在资源或目录变更后原样返回。不同用户或参数不能复用旧操作号。 */
     @Test void committedLightingRequestReplaysOnlyForOriginalActorAndInput() {
         String op=UUID.randomUUID().toString(),win=UUID.randomUUID().toString(),web=UUID.randomUUID().toString();

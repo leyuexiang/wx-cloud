@@ -479,30 +479,18 @@ public class Dim3dSceneService {
                     && !pin.operation().equals(operations.path(pin.platform()).asText())) throw bad("光照上传操作与平台不一致");
         }
         LightingSourceVerifier.verifyModels(jdbc,lightingParser,pins,expectedModels);
-        var existing=jdbc.queryForList("SELECT * FROM wx_3d_scene_template WHERE tenant_id=? AND source_key=? FOR UPDATE",actor.tenant(),source);
-        var row=existing.isEmpty()?null:existing.get(0);
-        long id=row==null?IdWorker.getId():((Number)row.get("id")).longValue();
-        long scene=row==null?IdWorker.getId():((Number)row.get("template_scene_id")).longValue();
-        int version=row==null?1:((Number)row.get("current_version_no")).intValue()+1;
+        // 同一操作的重试已在事务入口回读。新任务只插入首版，来源碰撞由唯一索引拒绝并回滚整笔写入。
+        long id=IdWorker.getId(),scene=IdWorker.getId();
+        int version=1;
         lighting.put("templateSceneId",Long.toString(scene)).put("templateVersionNo",version);
         packages.set(3,deps.toString());
-        if (row==null) {
-            jdbc.update("INSERT INTO wx_3d_scene(id,tenant_id,name,scene_desc,scene_category,scene_type,create_by) VALUES(?,?,?,?,?,'local3d',?)",
-                    scene,actor.tenant(),name,description,category,actor.user());
-            jdbc.update("""
-                    INSERT INTO wx_3d_scene_template(id,tenant_id,template_scene_id,source_type,source_key,template_name,template_desc,template_type,
-                    scene_type,category,save_scope,request_id,request_hash,create_by,published_version_no)
-                    VALUES(?,?,?,'ART_BAKED',?,?,?,'LIGHTING','local3d',?,'threeD',?,?,?,1)
-                    """,id,actor.tenant(),scene,source,name,description,category,"LIGHT:"+op,hash,actor.user());
-        } else {
-            if (!"0".equals(row.get("deleted").toString())) throw bad("制作来源已删除");
-            jdbc.update("UPDATE wx_3d_scene SET current_revision=?,name=?,scene_desc=?,scene_category=? WHERE id=? AND tenant_id=?",
-                    version,name,description,category,scene,actor.tenant());
-            jdbc.update("""
-                    UPDATE wx_3d_scene_template SET previous_published_version_no=published_version_no,published_version_no=?,current_version_no=?,
-                    template_name=?,template_desc=?,category=?,status='ONLINE',update_time=CURRENT_TIMESTAMP WHERE id=? AND tenant_id=?
-                    """,version,version,name,description,category,id,actor.tenant());
-        }
+        jdbc.update("INSERT INTO wx_3d_scene(id,tenant_id,name,scene_desc,scene_category,scene_type,create_by) VALUES(?,?,?,?,?,'local3d',?)",
+                scene,actor.tenant(),name,description,category,actor.user());
+        jdbc.update("""
+                INSERT INTO wx_3d_scene_template(id,tenant_id,template_scene_id,source_type,source_key,template_name,template_desc,template_type,
+                scene_type,category,save_scope,request_id,request_hash,create_by,published_version_no)
+                VALUES(?,?,?,'ART_BAKED',?,?,?,'LIGHTING','local3d',?,'threeD',?,?,?,1)
+                """,id,actor.tenant(),scene,source,name,description,category,"LIGHT:"+op,hash,actor.user());
         insertRevision(actor,scene,version,1,packages,"LIGHT:"+op,hash);
         jdbc.update("""
                 INSERT INTO wx_3d_scene_template_version(id,tenant_id,template_id,template_scene_id,version_no,revision_no,content_hash,create_by,operation_id)
