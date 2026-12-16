@@ -27,7 +27,7 @@ class ScenePublicationFileServiceTest {
 
     @BeforeEach void setup() throws Exception {
         jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", ""));
-        jdbc.execute("CREATE TABLE wx_3d_scene_publication_resource(publication_id VARCHAR(64),tenant_id BIGINT,resource_key VARCHAR(160),resource_id BIGINT,resource_revision BIGINT,content_hash VARCHAR(64),manifest_sha256 VARCHAR(64),operation_id VARCHAR(36),resource_scope VARCHAR(32),resource_tenant_id VARCHAR(20),snapshot_json CLOB)");
+        jdbc.execute("CREATE TABLE wx_3d_scene_publication_resource(publication_id VARCHAR(64),tenant_id BIGINT,resource_key VARCHAR(160),resource_id BIGINT,resource_revision BIGINT,content_hash VARCHAR(64),manifest_sha256 VARCHAR(64),operation_id VARCHAR(36),resource_scope VARCHAR(32),resource_tenant_id VARCHAR(20),snapshot_json CLOB,platform VARCHAR(32))");
         jdbc.execute("CREATE TABLE wx_3d_resource(id BIGINT,resource_scope VARCHAR(32),tenant_id VARCHAR(20),del_flag CHAR,content_state VARCHAR(16),current_revision BIGINT,resource_type VARCHAR(16) DEFAULT 'MODEL')");
         jdbc.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36),resource_id BIGINT,committed_revision BIGINT,resource_scope VARCHAR(32),tenant_id VARCHAR(20),status VARCHAR(16),after_snapshot CLOB)");
         var parser = new ArtResourceManifestVerifier();
@@ -48,7 +48,7 @@ class ScenePublicationFileServiceTest {
                 .put("manifest_sha256", manifestHash).put("content_state", "READY").put("del_flag", "0")
                 .put("content_format", "unity.assetbundle.v1").put("platform", "WebGL").put("app_compatibility", "test")
                 .put("storage_prefix", "resources/old/").put("manifest_path", "manifest.json");
-        jdbc.update("INSERT INTO wx_3d_scene_publication_resource VALUES('PUB-1',2,'model',21,1,?,?,'operation','TENANT_SHARED','2',?)", hash, manifestHash, snapshot.toString());
+        jdbc.update("INSERT INTO wx_3d_scene_publication_resource VALUES('PUB-1',2,'model',21,1,?,?,'operation','TENANT_SHARED','2',?,'WebGL')", hash, manifestHash, snapshot.toString());
         jdbc.update("INSERT INTO wx_3d_resource(id,resource_scope,tenant_id,del_flag,content_state,current_revision) VALUES(21,'TENANT_SHARED','2','0','READY',2)");
         jdbc.update("INSERT INTO wx_3d_resource_operation VALUES('operation',21,1,'TENANT_SHARED','2','COMMITTED',?)", snapshot.toString());
         tickets = mock(ScenePublicationTicketService.class);

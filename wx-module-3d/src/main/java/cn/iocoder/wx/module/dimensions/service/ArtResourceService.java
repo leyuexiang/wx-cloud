@@ -215,11 +215,11 @@ public class ArtResourceService {
                         !checked.compatibility().equals(snapshot.path("app_compatibility").asText())) throw ServiceException.of(CHECKSUM_MISMATCH);
                 return checked.files();
             }
-            case "unity.assetbundle.v1" -> {
+            case "unity.assetbundle.v1", ArtResourceManifestVerifier.LIGHTING -> {
                 var checked=verifier.verify(store.readManifest(prefix,manifest),id,digest,manifest);
                 // 历史快照缺省字段保持兼容；有明确平台/兼容标识时必须与真实清单一致。
                 if(!contentHash.equals(checked.contentHash())
-                        || snapshot.has("platform") && !"WebGL".equals(snapshot.path("platform").asText())
+                        || !format.equals(checked.format()) || snapshot.has("platform") && !checked.platform().equals(snapshot.path("platform").asText())
                         || snapshot.has("app_compatibility") && !checked.compatibility().equals(snapshot.path("app_compatibility").asText()))
                     throw ServiceException.of(CHECKSUM_MISMATCH);
                 return checked.files();
@@ -284,8 +284,12 @@ public class ArtResourceService {
         return create(body, false, binding);
     }
 
-    /** 合批查询至多一次访问数据库，保留请求顺序，未知目标不泄露其他项目或租户的编号。 */
+    /** 默认只批量查询一次，按需核实历史单资源冻结清单和模型版本。 */
     public Map<String,Object> matchUnity(JsonNode body) {
+        return matchUnity(body,false);
+    }
+
+    public Map<String,Object> matchUnity(JsonNode body,boolean includeLightingSource) {
         requireModelPermission("dim3d:model:edit");
         fields(body, Set.of("unityProjectKey", "items"));
         String project = projectKey(body);
@@ -320,6 +324,19 @@ public class ArtResourceService {
                 status = "MATCHED";
                 result.put("resourceId", row.get("id").toString());
                 result.put("currentRevision", row.get("current_revision").toString());
+                if (includeLightingSource) {
+                    if (!"WebGL".equals(row.get("platform")) || row.get("content_hash")==null || row.get("manifest_sha256")==null)
+                        throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
+                    String key="model/"+binding.number();
+                    var snapshot=committedSnapshot(row.get("id").toString(),row.get("current_revision").toString(),
+                            row.get("content_hash").toString(),row);
+                    if (!project.equals(snapshot.path("unity_project_key").asText()) || !binding.guid().equals(snapshot.path("unity_prefab_guid").asText())
+                            || !row.get("manifest_sha256").equals(snapshot.path("manifest_sha256").asText())) throw ServiceException.of(CHECKSUM_MISMATCH);
+                    result.put("resourceVersion",LightingSourceVerifier.singleVersion(snapshot,store,verifier,key));
+                    result.put("resourceKey",key);
+                    for (String field:List.of("platform","content_format","content_hash","manifest_sha256","app_compatibility"))
+                        result.put(camel(field),row.get(field));
+                }
             }
             result.put("status", status);
             return result;
@@ -371,6 +388,7 @@ public class ArtResourceService {
         args.addAll(numbers);
         return jdbc.queryForList("""
                 SELECT r.id,r.unity_resource_id,r.unity_prefab_guid,r.content_state,r.content_format,r.current_revision,
+                       r.resource_scope,r.tenant_id,r.platform,r.content_hash,r.manifest_sha256,r.app_compatibility,
                        EXISTS(SELECT 1 FROM wx_3d_model m
                            WHERE m.resource_id=r.id AND m.tenant_id=r.tenant_id AND m.del_flag='0'
                              AND m.resource_belong=CASE r.resource_scope
@@ -597,15 +615,20 @@ public class ArtResourceService {
         for(String key:List.of("id","resource_id","operation_type","status","expected_revision"))
             out.put(key.equals("id")?"operationId":camel(key),String.valueOf(row.get(key)));
         // 旧操作响应保持原有字段合同。只在新工作台操作返回登记所需的认证范围。
-        boolean unity = operationDescriptor(row.get("candidate_descriptor")).has("unityProjectKey");
+        var descriptor = operationDescriptor(row.get("candidate_descriptor"));
+        boolean unity = descriptor.has("unityProjectKey");
+        boolean lighting = ArtResourceManifestVerifier.LIGHTING.equals(descriptor.path("commit").path("contentFormat").asText());
         if (unity) out.put("resourceScope", row.get("resource_scope"));
         if(row.get("committed_revision")!=null)out.put("committedRevision",row.get("committed_revision").toString());
         Object stored=row.get("expires_at");
         LocalDateTime expiry=stored instanceof Timestamp stamp?stamp.toLocalDateTime():(LocalDateTime)stored;
         out.put("expiresAt",expiry.toInstant(ZoneOffset.UTC).toString());
         Object status = row.get("status");
-        if (("UPLOADING".equals(status) || unity && Set.of("FAILED", "VERIFYING").contains(status))
+        if (("UPLOADING".equals(status) || (unity || lighting) && Set.of("FAILED", "VERIFYING").contains(status))
                 && !expiry.isAfter(LocalDateTime.now(ZoneOffset.UTC))) out.put("status", "EXPIRED");
+        if (lighting && "VERIFYING".equals(out.get("status")) && descriptor.path("leaseUntil").isIntegralNumber()) {
+            out.put("leaseUntil", Instant.ofEpochSecond(descriptor.get("leaseUntil").asLong()).toString());
+        }
         if(row.get("error_code")!=null)out.put("errorCode",row.get("error_code"));
         return out;
     }

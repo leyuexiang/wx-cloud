@@ -29,17 +29,18 @@ public class ArtResourceClosureVerifier {
         JsonNode packs=manifest.parse(store.readManifest(prefix,verified.entry().get("packManifestPath")));
         JsonNode catalog=manifest.parse(store.readManifest(prefix,verified.entry().get("catalogPath")));
         version(packs);version(catalog);
-        if(!"WebGL".equals(text(packs,"platform")) || !"WebGL".equals(text(catalog,"platform"))) fail();
+        boolean independent = ArtResourceManifestVerifier.LIGHTING.equals(verified.format());
+        if(!verified.platform().equals(text(packs,"platform")) || !verified.platform().equals(text(catalog,"platform"))) fail();
         Map<String,JsonNode> packIndex=index(packs.get("packs"),"packId");
         Map<String,JsonNode> resources=index(catalog.get("resources"),"key");
         Map<String,Set<String>> packDependencies=new HashMap<>();
         Set<String> paths=new HashSet<>();
-        store.verifyUnityHeader(prefix,verified.entry().get("nativeManifestPath"));
+        if (!independent) store.verifyUnityHeader(prefix,verified.entry().get("nativeManifestPath"));
         for(JsonNode pack:packIndex.values()){
             String file=text(pack,"file");var actual=files.get(file);
             if(actual==null || !paths.add(file) || !hash(text(pack,"sha256")).equals(actual.sha256())
                 || !pack.path("size").isIntegralNumber() || pack.path("size").asLong()!=actual.size()
-                || !text(pack,"unityHash").matches("[0-9a-fA-F]{32}") || !"WebGL".equals(text(pack,"platform")))fail();
+                || !text(pack,"unityHash").matches("[0-9a-fA-F]{32}") || !verified.platform().equals(text(pack,"platform")))fail();
             strings(pack.get("assetNames"));
             packDependencies.put(text(pack,"packId"),strings(pack.get("dependencies")));
             if (sharedPackage != null && file.equals(verified.entry().get("packagePath"))) {
@@ -64,6 +65,19 @@ public class ArtResourceClosureVerifier {
                 if(owner!=null)fail();owner=resource;
             }
         }
+        if (independent) {
+            // 光照目录只投影光照文本及其引用的纹理，不允许借额外文件绕过包闭包授权。
+            if (owner == null || !"LightingManifest".equals(text(owner,"kind")) || sharedPackage != null
+                    || binding != null || !text(packs,"projectId").equals(text(catalog,"projectId"))) fail();
+            for (String field : List.of("catalogPath","packManifestPath","lightingManifestPath"))
+                if (!paths.add(verified.entry().get(field))) fail();
+            if (!paths.equals(files.keySet())) fail();
+            if (files.get(verified.entry().get("lightingManifestPath")).size()>1_048_576) fail();
+            for (var pack:packIndex.values()) if (pack.path("assetNames").size()!=1 || !pack.path("dependencies").isEmpty()) fail();
+            JsonNode light = manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
+            verifyLighting(light, owner, resources, packIndex.keySet());
+            return;
+        }
         if(owner==null || !text(owner,"kind").equalsIgnoreCase(verified.kind().equals("COMPOSITION")?"Model":verified.kind()))fail();
         // 先核对模型绑定和共享包边界，原生场景继续走独立的完整闭包校验。
         if (binding != null) verifyUnityBinding(verified, owner, binding);
@@ -77,6 +91,48 @@ public class ArtResourceClosureVerifier {
             JsonNode light=manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
             lighting(light,owner,resources);
         }else if(resources.values().stream().anyMatch(row->text(row,"kind").equalsIgnoreCase("Lighting")))fail();
+    }
+
+    /** 清单内局部图集编号必须连续。渲染器身份只在同一摆放中唯一，允许同模型复用。 */
+    static void verifyLighting(JsonNode light, JsonNode owner, Map<String,JsonNode> resources, Set<String> packs) {
+        var profile=LightingProfiles.sidecar(light);
+        if (light.path("rendererSchemaVersion").asInt()!=1 || !light.path("lightmaps").isArray()
+                || light.path("lightmaps").isEmpty() || light.path("lightmaps").size()>128) fail();
+        Set<String> used = new HashSet<>(Set.of(text(owner,"key")));
+        Set<String> selected = new HashSet<>(Set.of(text(owner,"packId")));
+        int count=0;
+        for (var map : light.path("lightmaps")) {
+            if (!map.path("localIndex").isInt() || map.path("localIndex").asInt()!=count++) fail();
+            texture(map,"colorKey",true,resources,used,selected);
+            texture(map,"directionalKey",profile.has("directional"),resources,used,selected);
+            texture(map,"shadowMaskKey",profile.has("shadow-mask"),resources,used,selected);
+        }
+        if (!LightingProfiles.BASE.equals(profile)) verifyExtensions(light,profile,resources,used,selected);
+        if (!used.equals(resources.keySet()) || !selected.equals(packs)) fail();
+        var instances=index(light.get("instances"),"instanceId");
+        // 独立光照在上传提交时即核对业务播放器容量，重复摆放只消耗一个模型名额。
+        if (instances.size()>LightingSourceVerifier.MAX_PLACEMENTS) fail();
+        Set<String> modelKeys=new HashSet<>();
+        int rendererCount=0;
+        for (var instance:instances.values()) {
+            modelKeys.add(text(instance,"resourceKey"));
+            if (modelKeys.size()>LightingSourceVerifier.MAX_MODELS) fail();
+            text(instance,"resourceVersion");
+            var renderers=index(instance.get("renderers"),"rendererStableId");
+            var placement=instance.path("placement");
+            if (!"BakedWorld".equals(text(placement,"policy"))) fail();
+            numbers(placement.get("rootLocalToWorld"),16,false);
+            var transforms=index(placement.get("renderers"),"rendererStableId");
+            rendererCount+=renderers.size();
+            if (renderers.isEmpty() || rendererCount>16384 || !transforms.keySet().equals(renderers.keySet())) fail();
+            for (var item:transforms.values()) numbers(item.get("localToRoot"),16,false);
+            for (var renderer:renderers.values()) {
+                var local=renderer.path("localLightmapIndex");
+                var scale=renderer.path("lightmapScaleOffset");
+                if (!local.isInt() || local.asInt()<0 || local.asInt()>=count || !scale.isArray() || scale.size()!=4) fail();
+                numbers(scale,4,true);
+            }
+        }
     }
 
     private void verifyScene(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode owner,
@@ -184,6 +240,66 @@ public class ArtResourceClosureVerifier {
     private static Set<String> strings(JsonNode rows){
         if(rows==null || !rows.isArray() || rows.size()>4096)fail();Set<String> result=new HashSet<>();
         for(JsonNode row:rows)if(!row.isTextual() || row.asText().isBlank() || !result.add(row.asText()))fail();return result;
+    }
+    private static void texture(JsonNode row,String field,boolean required,Map<String,JsonNode> resources,
+                                Set<String> used,Set<String> selected) {
+        if (!required) {
+            if (row.has(field) && !"".equals(row.path(field).textValue())) fail();
+            return;
+        }
+        String key=text(row,field);
+        var texture=resources.get(key);
+        if (texture==null || !"Texture".equals(text(texture,"kind"))) fail();
+        used.add(key);
+        selected.add(text(texture,"packId"));
+    }
+
+    static void verifyExtensions(JsonNode light,LightingProfiles.Profile profile,Map<String,JsonNode> resources,
+                                 Set<String> used,Set<String> selected) {
+        for (var entry:Map.of("mixedLights","shadow-mask","lightProbes","light-probes","reflectionProbes","reflection-probes").entrySet()) {
+            var rows=light.path(entry.getKey());
+            if (!rows.isArray() || rows.size()>4096 || rows.isEmpty()==profile.has(entry.getValue())) fail();
+        }
+        if (!light.get("mixedLights").isEmpty()) for (var row:index(light.get("mixedLights"),"lightKey").values()) {
+            pose(row);
+            numbers(row.get("color"),4,false);
+            if (!Set.of("Directional","Point","Spot").contains(text(row,"type"))
+                    || !Set.of("None","Hard","Soft").contains(text(row,"shadows"))) fail();
+            bounded(row,"intensity",Float.MAX_VALUE);
+            bounded(row,"range",Float.MAX_VALUE);
+            bounded(row,"shadowStrength",1);
+            bounded(row,"innerSpotAngle",bounded(row,"spotAngle",180));
+            var channel=row.path("occlusionMaskChannel");
+            var index=row.path("probeOcclusionLightIndex");
+            if (!channel.isInt() || channel.asInt()<0 || channel.asInt()>3 || !index.isInt() || index.asInt() < -1) fail();
+        }
+        for (var row:light.path("lightProbes")) {
+            numbers(row.get("position"),3,false);
+            numbers(row.get("coefficients"),27,false);
+        }
+        if (!light.get("reflectionProbes").isEmpty()) for (var row:index(light.get("reflectionProbes"),"probeKey").values()) {
+            pose(row);
+            numbers(row.get("center"),3,false);
+            numbers(row.get("size"),3,false);
+            for (var value:row.get("size")) if (value.asDouble()<=0) fail();
+            bounded(row,"intensity",Float.MAX_VALUE);
+            bounded(row,"blendDistance",Float.MAX_VALUE);
+            if (!row.path("boxProjection").isBoolean() || !row.path("importance").isInt()) fail();
+            texture(row,"cubemapKey",true,resources,used,selected);
+        }
+    }
+    private static void pose(JsonNode row) {
+        numbers(row.get("position"),3,false);
+        numbers(row.get("rotation"),4,false);
+        double norm=0;
+        for (var value:row.get("rotation")) norm+=value.asDouble()*value.asDouble();
+        if (Math.abs(norm-1)>0.0001) fail();
+    }
+    private static double bounded(JsonNode row,String field,double max) {
+        var number=row.path(field);
+        double value=number.asDouble();
+        if (!number.isNumber() || !Double.isFinite(value) || value<0 || value>max) fail();
+        return value;
     }
     private static void numbers(JsonNode rows,int length,boolean uv){
         if(rows==null || !rows.isArray() || rows.size()!=length)fail();

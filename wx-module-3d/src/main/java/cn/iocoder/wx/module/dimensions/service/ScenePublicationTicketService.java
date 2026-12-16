@@ -43,6 +43,13 @@ public class ScenePublicationTicketService {
     /** 为当前租户的已发布记录签发短时只读票据。 */
     @Transactional
     public Map<String, Object> issue(String publicationId, int expiresInSeconds) {
+        return issue(publicationId,expiresInSeconds,"WebGL");
+    }
+
+    /** 票据与签发平台同时持久化，后续匿名请求不得再次选择平台。 */
+    @Transactional
+    public Map<String, Object> issue(String publicationId, int expiresInSeconds,String platform) {
+        if (!ArtResourceManifestVerifier.PLATFORMS.contains(platform)) throw new ServiceException(400,"平台无效");
         var actor = access.actor();
         if (expiresInSeconds < MIN_SECONDS || expiresInSeconds > MAX_SECONDS) throw new ServiceException(400, "票据有效期必须在60到3600秒之间");
         var publications = jdbc.queryForList("SELECT tenant_id,NULL grant_id FROM wx_3d_scene_publication WHERE publication_id=? AND tenant_id=? AND status='PUBLISHED'",
@@ -58,14 +65,23 @@ public class ScenePublicationTicketService {
         if (publications.size() != 1) throw new ServiceException(404, "发布记录不存在或已撤销");
         var publication = publications.get(0);
         long owner = ((Number) publication.get("tenant_id")).longValue();
+        // 网页端新增的普通市场资源不能凭同名键推断桌面版本。整份目录齐备后再发桌面票据。
+        if ("StandaloneWindows64".equals(platform) && !jdbc.queryForList("""
+                SELECT 1 FROM wx_3d_scene_publication_resource w
+                WHERE w.publication_id=? AND w.tenant_id=? AND w.platform='WebGL'
+                  AND NOT EXISTS (SELECT 1 FROM wx_3d_scene_publication_resource d
+                      WHERE d.publication_id=w.publication_id AND d.tenant_id=w.tenant_id
+                      AND d.resource_key=w.resource_key AND d.platform='StandaloneWindows64')
+                LIMIT 1
+                """,publicationId,owner).isEmpty()) throw new ServiceException(409,"发布资源缺少桌面平台固定版本");
         String raw = randomToken();
         String ticketId = "TKT-" + IdWorker.getId();
-        jdbc.update("INSERT INTO wx_3d_scene_publication_ticket(id,ticket_id,publication_id,tenant_id,token_hash,scope,status,expires_time,created_by,scene_grant_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        jdbc.update("INSERT INTO wx_3d_scene_publication_ticket(id,ticket_id,publication_id,tenant_id,token_hash,scope,status,expires_time,created_by,scene_grant_id,platform) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 IdWorker.getId(), ticketId, publicationId, owner, sha256(raw), "READ", "ACTIVE",
-                Timestamp.from(Instant.now().plusSeconds(expiresInSeconds)), actor.user(), publication.get("grant_id"));
+                Timestamp.from(Instant.now().plusSeconds(expiresInSeconds)), actor.user(), publication.get("grant_id"),platform);
         audit(new ArtResourceAccess.Actor(actor.user(), owner), publicationId, ticketId, "TICKET_ISSUE", "");
         return Map.of("ticketId", ticketId, "token", raw, "publicationId", publicationId,
-                "expiresInSeconds", expiresInSeconds, "scope", "READ");
+                "expiresInSeconds", expiresInSeconds, "scope", "READ","platform",platform);
     }
 
     /** 撤销票据。发布记录撤销时，即使票据仍在有效期内也无法通过校验。 */
@@ -181,17 +197,19 @@ public class ScenePublicationTicketService {
         return sha256(token);
     }
 
-    public record ResourceGrant(String publicationId, long tenant, Instant expiresAt) {}
+    public record ResourceGrant(String publicationId, long tenant, Instant expiresAt, String platform) {
+        public ResourceGrant(String id,long tenant,Instant expiry) { this(id,tenant,expiry,"WebGL"); }
+    }
 
     /** 资源准入仅由票据绑定推导，不读取登录角色或调用者传入的租户。 */
     public ResourceGrant authorizeResources(String token) {
-        var rows = jdbc.query("SELECT p.publication_id,p.tenant_id,p.index_version,t.expires_time FROM wx_3d_scene_publication_ticket t "
+        var rows = jdbc.query("SELECT p.publication_id,p.tenant_id,p.index_version,t.expires_time,t.platform FROM wx_3d_scene_publication_ticket t "
                 + "JOIN wx_3d_scene_publication p ON p.publication_id=t.publication_id AND p.tenant_id=t.tenant_id "
                 + "WHERE " + READABLE_TICKET,
                 (result, number) -> {
                     if (result.getInt("index_version") != 2) throw new ServiceException(409, "发布缺少固定资源索引");
                     // 通过 JDBC 时间读取器兼容不同驱动对 DATETIME 的对象类型选择。
-                    return new ResourceGrant(result.getString("publication_id"), result.getLong("tenant_id"), result.getTimestamp("expires_time").toInstant());
+                    return new ResourceGrant(result.getString("publication_id"), result.getLong("tenant_id"), result.getTimestamp("expires_time").toInstant(),result.getString("platform"));
                 }, tokenHash(token), Timestamp.from(Instant.now()));
         if (rows.size() != 1) throw new ServiceException(401, "访问票据已失效");
         return rows.get(0);

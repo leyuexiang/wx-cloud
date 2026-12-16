@@ -35,8 +35,8 @@ public class ArtResourceController {
 
     /** 批量解析本地模型的当前修订，沿用模型编辑权限及资源范围维护权限。 */
     @PostMapping("/resources/unity-bindings/match")
-    public CommonResult<?> matchUnity(@RequestBody byte[] body) {
-        return CommonResult.success(service.matchUnity(parser.parse(body)));
+    public CommonResult<?> matchUnity(@RequestBody byte[] body,@RequestParam(defaultValue="false") boolean includeLightingSource) {
+        return CommonResult.success(service.matchUnity(parser.parse(body),includeLightingSource));
     }
 
     /** 按归属、项目、兼容身份和包摘要登记一次物理包；摘要命中时复用现有对象路径。 */

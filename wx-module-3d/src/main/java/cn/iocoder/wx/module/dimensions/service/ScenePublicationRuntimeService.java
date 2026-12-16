@@ -45,6 +45,22 @@ public class ScenePublicationRuntimeService {
         if (key == null) throw new ServiceException(404, "发布包不存在");
         Snapshot snapshot = verifiedSnapshot(ticket);
         Map<String, Object> source = snapshot.source();
+        // 首屏独立投影光照，无需等待第一个模型分块。严禁修改按发布编号缓存的原始快照。
+        if ("threeD".equals(part) && ((String)source.get("dependenciesJson")).contains("lightingTemplate")) {
+            try {
+                var lighting=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree((String)source.get("dependenciesJson")).get("lightingTemplate");
+                if (lighting!=null) {
+                    var grant=tickets.authorizeResources(ticket);
+                    if (!grant.publicationId().equals(source.get("publicationId"))) throw damaged();
+                    var manifest=lighting.path("platformManifests").get(grant.platform());
+                    if (manifest==null) throw damaged();
+                    lighting.putObject("platformManifests").set(grant.platform(),manifest);
+                    return Map.of("publicationId",source.get("publicationId"),"sceneId",source.get("sceneId"),
+                            "revisionNo",source.get("revisionNo"),key,source.get(key),"lightingTemplate",lighting,
+                            "resources",files.batch(grant,Set.of(lighting.path("lightingResourceKey").asText())));
+                }
+            } catch (IOException e) { throw damaged(); }
+        }
         return Map.of("publicationId", source.get("publicationId"), "sceneId", source.get("sceneId"),
                 "revisionNo", source.get("revisionNo"), key, source.get(key));
     }
@@ -85,6 +101,30 @@ public class ScenePublicationRuntimeService {
             if (!grant.publicationId().equals(snapshot.source().get("publicationId")))
                 throw new ServiceException(401, "访问票据已失效");
             resourceMetas.addAll(files.batch(grant, modelKeys));
+            if (!"WebGL".equals(grant.platform())) {
+                // 每种模型只投影一次，实例记录引用按当前票据授权的编号，与资源目录保持一致。
+                Map<String,String> projected=new HashMap<>();
+                for (var meta:resourceMetas) {
+                    String key=meta.get("resourceKey").toString();
+                    com.fasterxml.jackson.databind.node.ObjectNode model=index.resources().get(key).deepCopy();
+                    for (String field:List.of("assetId","revision","contentHash","manifestSha256"))
+                        model.put(field,meta.get(field).toString());
+                    // 网页编辑器会在 metadata 冗余写入身份，桌面响应的同义字段也必须来自同一条固定引用。
+                    if (model.has("resourceId")) model.put("resourceId",meta.get("resourceId").toString());
+                    if (model.get("metadata") instanceof com.fasterxml.jackson.databind.node.ObjectNode metadata)
+                        for (String field:List.of("assetId","resourceId","revision","contentHash","manifestSha256","platform"))
+                            if (metadata.has(field)) metadata.put(field,meta.get(field).toString());
+                    projected.put(key,model.toString());
+                }
+                for (var item:items) {
+                    List<String> records=new ArrayList<>();
+                    for (String key:index.byInstance().get(item.get("instanceId")).resources()) {
+                        String record=projected.get(key);
+                        records.add(record!=null?record:index.resources().get(key).toString());
+                    }
+                    item.put("resources",records);
+                }
+            }
             resourceMetas.addAll(images.sign(grant, imageKeys));
             // 文件签名过程中也可能撤销发布。再次读取准入后才交付本批地址。
             if (!grant.equals(tickets.authorizeResources(ticket))) throw new ServiceException(401, "访问票据已失效");

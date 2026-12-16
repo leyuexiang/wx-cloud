@@ -32,6 +32,12 @@ public class Dim3dSceneService {
     @Resource private ObjectMapper json;
     @Resource private DictDataApi dictionaries;
     @Resource private Dim3dImageResourceService images;
+    @Resource private ScenePublicationDependencyService lightingDependencies;
+    @Resource private org.springframework.transaction.PlatformTransactionManager lightingTransactions;
+    @Resource private ArtResourceObjectStore lightingStore;
+    @Resource private ArtResourceManifestVerifier lightingParser;
+    /** 必须由两端对照实测后在目标环境显式开放，缺省不接受地理实例。 */
+    @Resource private LightingProfiles lightingProfiles=new LightingProfiles();
     /** 兼容期共享正文双写开关，默认关闭；未完成结构迁移时不得访问新表。 */
     @Value("${dim3d.scene-content.dual-write-enabled:false}")
     private boolean sceneContentDualWriteEnabled;
@@ -177,6 +183,7 @@ public class Dim3dSceneService {
                 copied, actor.tenant(), name, original.get("scene_desc"), original.get("scene_category"),
                 original.get("scene_type"), original.get("cover_asset_id"), actor.user());
         insertRevision(actor, copied, 1, ((Number) revision.get("schema_version")).intValue(), packages, "initial", "0".repeat(64));
+        registerLighting(actor.tenant(),copied,1,parsePackage(packages.get(3)));
         return summary(directoryScene(copied, actor));
     }
 
@@ -335,6 +342,17 @@ public class Dim3dSceneService {
         requireLock(row, actor, token);
         int current = ((Number) row.get("current_revision")).intValue();
         if (current != body.path("baseRevisionNo").asInt()) return Map.of("sceneId", id, "conflict", true, "conflictRevisionNo", current);
+        // 对照首版而非上一个修订，允许撤销删除和原件移动。普通场景没有制作身份，不能注入该字段。
+        var lighting=parsed.get(3).get("lightingTemplate");
+        if (lighting==null) rejectUnboundPlacements(parsed.get(1));
+        if (lighting!=null || !jdbc.queryForList("SELECT 1 FROM wx_3d_scene_revision_resource WHERE tenant_id=? AND scene_id=? AND revision_no=1 LIMIT 1",
+                actor.tenant(),requireId(id)).isEmpty()) {
+            var first=revisionRowWithContent(actor,jdbc.queryForMap("SELECT * FROM wx_3d_scene_revision WHERE tenant_id=? AND scene_id=? AND revision_no=1",
+                    actor.tenant(),requireId(id)));
+            if (lighting==null || !sameLighting(lighting,parsePackage(first.get("dependencies_json").toString()).get("lightingTemplate")))
+                throw bad("光照依赖不能增删或替换");
+            verifyPlacementEdit(parsePackage(first.get("three_d_json").toString()),parsed.get(1));
+        }
         validateNodeTree(parsed.get(1), "gis".equals(row.get("scene_type")));
         SceneFourPackageRules.validate(parsed.get(0), parsed.get(1), parsed.get(2), parsed.get(3));
         // DATA-06 先在保存门禁构建同书签派生索引，来源摘要只覆盖四包正文，确保后续索引存储不会接受无法重建的区块成员。
@@ -345,8 +363,213 @@ public class Dim3dSceneService {
             throw bad(error.getMessage());
         }
         long revision = insertRevision(actor, requireId(id), current + 1, 1, packages, request, hash);
+        registerLighting(actor.tenant(),requireId(id),current+1,parsed.get(3));
         jdbc.update("UPDATE wx_3d_scene SET current_revision=?,name=?,update_time=CURRENT_TIMESTAMP WHERE id=? AND tenant_id=?", current + 1, name, requireId(id), actor.tenant());
         return Map.of("sceneId", id, "revisionId", Long.toString(revision), "revisionNo", current + 1, "lockVersion", current + 1, "conflict", false, "savedTime", Instant.now().toString());
+    }
+
+    /** 网页重新序列化可能把 500.0 写成 500。仅锚点允许数值类型等价，版本和资源摘要仍须逐字段一致。 */
+    static boolean sameLighting(JsonNode current,JsonNode original) {
+        if (original==null || !current.isObject() || !original.isObject()) return false;
+        if (!original.has("geoAnchor")) return current.equals(original);
+        var left=current.path("geoAnchor");
+        var right=original.path("geoAnchor");
+        if (!left.isObject() || left.size()!=3) return false;
+        for (String key:List.of("longitude","latitude","height")) {
+            if (!left.path(key).isNumber() || !right.path(key).isNumber()
+                    || left.path(key).decimalValue().compareTo(right.path(key).decimalValue())!=0) return false;
+        }
+        for (var fields=original.fields();fields.hasNext();) {
+            var field=fields.next();
+            if (!"geoAnchor".equals(field.getKey()) && !field.getValue().equals(current.get(field.getKey()))) return false;
+        }
+        return current.size()==original.size();
+    }
+
+    /** 两平台的光照上传与模型批次必须先提交。这里仅在同一事务内切换完整目录和版本指针。 */
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    public Map<String,Object> commitLighting(JsonNode body) {
+        var actor=access.actor();
+        access.maintain(actor,"GLOBAL_SYSTEM","0");
+        String op=lightingOperation(body,"operationId");
+        String source=text(body,"sourceKey",160);
+        ArtResourceManifestVerifier.requirePath(source);
+        String name=text(body,"templateName",100), description=optional(body,"templateDesc",500), category=optional(body,"category",100);
+        var operations=body.path("platformOperationIds");
+        String win=lightingOperation(operations,"StandaloneWindows64"), web=lightingOperation(operations,"WebGL");
+        if (operations.size()!=2 || win.equals(web) || win.equals(op) || web.equals(op)) throw bad("平台操作号不正确");
+        var fingerprint=json.createArrayNode().add(source).add(win).add(web).add(name).add(description).add(category);
+        for (String key:PACKAGE_KEYS) fingerprint.add(text(body,key,4*1024*1024));
+        String hash=digest(fingerprint.toString());
+        var previous=lightingReplay(actor,op,hash);
+        if (previous!=null) return previous;
+        validateTemplateClassification("LIGHTING",category);
+        List<String> packages=snapshotPackages(body,"threeD","local3d",name);
+        ObjectNode deps=parsePackage(packages.get(3));
+        if (!(deps.get("lightingTemplate") instanceof ObjectNode lighting) || lighting.has("templateSceneId")
+                || lighting.has("templateVersionNo")) throw bad("光照模板身份只能由服务端写入");
+        requireLightingMaster(parsePackage(packages.get(0)),deps);
+        var three=parsePackage(packages.get(1));
+        Map<String,String> placements=lightingPlacements(three,true);
+        Set<String> ownerIds=new HashSet<>();
+        Map<String,String> modelKeys=new HashMap<>();
+        for (var node:three.path("objects"))
+            modelKeys.put(text(node,"instanceId",160),node.path("resourceRefKeys").get(0).asText());
+        Set<String> logical=new HashSet<>();
+        for (var item:deps.path("resources")) {
+            String key=text(item,"resourceKey",160);
+            if (!logical.add(key) || !"unity-model".equals(item.path("kind").asText()) || item.path("owners").isEmpty())
+                throw bad("模型依赖重复或缺少所有者");
+            for (var owner:item.path("owners")) {
+                String id=text(owner,"instanceId",160);
+                if (!ownerIds.add(id) || !key.equals(modelKeys.get(id))) throw bad("模型所有者不匹配");
+            }
+        }
+        if (!ownerIds.equals(modelKeys.keySet())) throw bad("模型所有者不完整");
+        logical.add(text(lighting,"lightingResourceKey",160));
+        // 读取外部文件必须在资源行加锁之前。随后以同一操作号和摘要重新锁定版本。
+        lightingProfiles.require(lighting.path("platformManifests"),null);
+        var expectedModels=new LightingSourceVerifier(jdbc,lightingStore,lightingParser).verify(actor.user(),operations,lighting,placements,three);
+        var tx=new org.springframework.transaction.support.TransactionTemplate(lightingTransactions);
+        tx.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        // 并发首发可能形成唯一键竞争或数据库死锁。失败事务完整回滚后才查询胜方回执，至多再试一次。
+        for (int attempt=0;attempt<2;attempt++) {
+            try {
+                return tx.execute(status -> {
+                    var replay=lightingReplay(actor,op,hash);
+                    if (replay!=null) return replay;
+                    return persistLighting(actor,op,hash,operations,source,name,description,category,
+                            new ArrayList<>(packages),deps.deepCopy(),logical,expectedModels);
+                });
+            } catch (org.springframework.dao.PessimisticLockingFailureException | DuplicateKeyException race) {
+                var winner=tx.execute(status -> lightingReplay(actor,op,hash));
+                if (winner!=null) return winner;
+            }
+        }
+        throw new ServiceException(409,"发布来源或子操作已被其他提交占用，请复核后重试");
+    }
+
+    private Map<String,Object> lightingReplay(ArtResourceAccess.Actor actor,String op,String hash) {
+        var replay=jdbc.queryForList("SELECT * FROM wx_3d_lighting_operation WHERE operation_id=?",op);
+        if (!replay.isEmpty()) {
+            var row=replay.get(0);
+            if (!hash.equals(row.get("request_hash")) || !Objects.equals(actor.user(),row.get("operator_id"))
+                    || !Objects.equals(actor.tenant(),row.get("tenant_id"))) throw new ServiceException(409,"光照操作号已绑定其他请求");
+            return json.convertValue(parsePackage(row.get("receipt_json").toString()),new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
+        }
+        return null;
+    }
+
+    /** 事务内只校验数据库中已提交的固定版本，执行模板、修订、依赖和操作回执的原子写入。 */
+    private Map<String,Object> persistLighting(ArtResourceAccess.Actor actor,String op,String hash,JsonNode operations,
+            String source,String name,String description,String category,List<String> packages,ObjectNode deps,
+            Set<String> logical,LightingSourceVerifier.ModelProof expectedModels) {
+        String win=operations.path("StandaloneWindows64").asText(),web=operations.path("WebGL").asText();
+        ObjectNode lighting=(ObjectNode)deps.get("lightingTemplate");
+        var pins=lightingDependencies.lightingPins(deps,actor.tenant(),null);
+        if (pins.size()!=logical.size()*2) throw bad("两端依赖不完整");
+        for (var pin:pins) {
+            if (!logical.contains(pin.key()) || !"GLOBAL_SYSTEM".equals(pin.scope())) throw bad("资源范围错误");
+            if (pin.key().equals(lighting.path("lightingResourceKey").asText())
+                    && !pin.operation().equals(operations.path(pin.platform()).asText())) throw bad("光照上传操作与平台不一致");
+        }
+        LightingSourceVerifier.verifyModels(jdbc,lightingParser,pins,expectedModels);
+        var existing=jdbc.queryForList("SELECT * FROM wx_3d_scene_template WHERE tenant_id=? AND source_key=? FOR UPDATE",actor.tenant(),source);
+        var row=existing.isEmpty()?null:existing.get(0);
+        long id=row==null?IdWorker.getId():((Number)row.get("id")).longValue();
+        long scene=row==null?IdWorker.getId():((Number)row.get("template_scene_id")).longValue();
+        int version=row==null?1:((Number)row.get("current_version_no")).intValue()+1;
+        lighting.put("templateSceneId",Long.toString(scene)).put("templateVersionNo",version);
+        packages.set(3,deps.toString());
+        if (row==null) {
+            jdbc.update("INSERT INTO wx_3d_scene(id,tenant_id,name,scene_desc,scene_category,scene_type,create_by) VALUES(?,?,?,?,?,'local3d',?)",
+                    scene,actor.tenant(),name,description,category,actor.user());
+            jdbc.update("""
+                    INSERT INTO wx_3d_scene_template(id,tenant_id,template_scene_id,source_type,source_key,template_name,template_desc,template_type,
+                    scene_type,category,save_scope,request_id,request_hash,create_by,published_version_no)
+                    VALUES(?,?,?,'ART_BAKED',?,?,?,'LIGHTING','local3d',?,'threeD',?,?,?,1)
+                    """,id,actor.tenant(),scene,source,name,description,category,"LIGHT:"+op,hash,actor.user());
+        } else {
+            if (!"0".equals(row.get("deleted").toString())) throw bad("制作来源已删除");
+            jdbc.update("UPDATE wx_3d_scene SET current_revision=?,name=?,scene_desc=?,scene_category=? WHERE id=? AND tenant_id=?",
+                    version,name,description,category,scene,actor.tenant());
+            jdbc.update("""
+                    UPDATE wx_3d_scene_template SET previous_published_version_no=published_version_no,published_version_no=?,current_version_no=?,
+                    template_name=?,template_desc=?,category=?,status='ONLINE',update_time=CURRENT_TIMESTAMP WHERE id=? AND tenant_id=?
+                    """,version,version,name,description,category,id,actor.tenant());
+        }
+        insertRevision(actor,scene,version,1,packages,"LIGHT:"+op,hash);
+        jdbc.update("""
+                INSERT INTO wx_3d_scene_template_version(id,tenant_id,template_id,template_scene_id,version_no,revision_no,content_hash,create_by,operation_id)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                """,IdWorker.getId(),actor.tenant(),id,scene,version,version,hash,actor.user(),op);
+        lightingDependencies.saveRevision(actor.tenant(),scene,version,pins);
+        ObjectNode receipt=json.createObjectNode().put("id",Long.toString(id)).put("templateSceneId",Long.toString(scene))
+                .put("templateVersionNo",version).put("operationId",op).put("sourceKey",source);
+        receipt.set("platformOperationIds",operations);receipt.set("platformManifests",lighting.get("platformManifests"));
+        jdbc.update("INSERT INTO wx_3d_lighting_operation(operation_id,tenant_id,operator_id,request_hash,desktop_operation,web_operation,receipt_json) VALUES(?,?,?,?,?,?,?)",
+                op,actor.tenant(),actor.user(),hash,win,web,receipt.toString());
+        return json.convertValue(receipt,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
+    }
+
+    /** 锁定并批量登记派生场景的固定版本，复制或保存时不跟随资源当前指针。 */
+    private void registerLighting(long tenant,long scene,int version,JsonNode deps) {
+        if (deps.has("lightingTemplate")) lightingDependencies.saveRevision(tenant,scene,version,lightingDependencies.lightingPins(deps,tenant,null));
+    }
+
+    private static String lightingOperation(JsonNode body,String field) {
+        String op=text(body,field,36);
+        if (!op.matches("[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")) throw bad("光照操作号无效");
+        return op;
+    }
+
+    /** 美术母版只有本地摆放和烘焙资源。交互、业务数据及地理坐标归实例所有。 */
+    static void requireLightingMaster(JsonNode scene,JsonNode deps) {
+        var lighting=deps.path("lightingTemplate");
+        if (lighting.has("geoAnchor") || lighting.has("headingDegrees")) throw bad("地理锚点和朝向只能在创建地理实例时指定");
+        for (String key:List.of("dataBindings","behaviors","deviceBindings")) {
+            var records=deps.path(key);
+            if (!records.isArray() || !records.isEmpty()) throw bad("美术模板不能包含交互、数据或设备绑定");
+        }
+        for (String key:List.of("sceneActions","publicRequests","requestGlobalConfig")) {
+            if (!scene.path(key).isEmpty()) throw bad("美术模板不能包含场景动作或请求配置");
+        }
+    }
+
+    static void verifyPlacementEdit(JsonNode initial,JsonNode edited) {
+        var original=lightingPlacements(initial,false);
+        var current=lightingPlacements(edited,false);
+        if (!original.entrySet().containsAll(current.entrySet())) throw bad("光照摆放不能新增或改绑");
+        Set<String> retained=new HashSet<>();
+        for (var node:edited.path("objects")) retained.add(node.path("instanceId").asText());
+        for (var node:initial.path("objects")) {
+            if (node.has("placementKey") && retained.contains(node.path("instanceId").asText())
+                    && !current.containsKey(node.path("placementKey").asText())) throw bad("原光照实例不能丢失摆放键");
+        }
+    }
+
+    static void rejectUnboundPlacements(JsonNode three) {
+        for (var node:three.path("objects")) if (node.has("placementKey")) throw bad("摆放键必须绑定场景光照模板");
+    }
+
+    /** 制作态所有模型须具备唯一摆放键。编辑时普通新增对象不产生新摆放。 */
+    static Map<String,String> lightingPlacements(JsonNode three,boolean publishing) {
+        var objects=three.path("objects");
+        if (publishing && (!objects.isArray() || objects.isEmpty() || objects.size()>LightingSourceVerifier.MAX_PLACEMENTS))
+            throw bad("光照模板须有 1 至 "+LightingSourceVerifier.MAX_PLACEMENTS+" 个摆放");
+        Map<String,String> result=new HashMap<>();
+        Set<String> models=new HashSet<>();
+        for (var node:objects) {
+            if (!publishing && !node.has("placementKey")) continue;
+            var keys=node.path("resourceRefKeys");
+            String placement=text(node,"placementKey",160);
+            if (!"model".equals(node.path("targetType").asText()) || !keys.isArray() || keys.size()!=1
+                    || publishing && node.hasNonNull("parentInstanceId") || result.put(placement,text(node,"instanceId",160)+":"+keys.get(0).asText())!=null)
+                throw bad("光照摆放无效或重复");
+            if (publishing && models.add(keys.get(0).asText()) && models.size()>LightingSourceVerifier.MAX_MODELS)
+                throw bad("光照模板最多支持 "+LightingSourceVerifier.MAX_MODELS+" 种模型");
+        }
+        return result;
     }
 
     /**
@@ -372,11 +595,17 @@ public class Dim3dSceneService {
         int requestedRevision = requiredInt(body, "sourceRevisionNo");
         if (!Set.of("twoD", "threeD", "all").contains(scope)) throw bad("保存范围无效");
         if (requestedRevision < 1) throw bad("来源修订号无效");
+        if ("LIGHTING".equals(templateType)) throw bad("光照模板须由美术发布");
         validateTemplateClassification(templateType, category);
         if (!cover.isEmpty()) throw bad("当前服务无法验证模板封面归属，请先移除封面");
 
         var source = scene(sourceId, actor, true);
         List<String> packages = snapshotPackages(body, scope, source.get("scene_type").toString(), name);
+        if (parsePackage(packages.get(3)).has("lightingTemplate")) throw bad("光照依赖须由美术发布");
+        rejectUnboundPlacements(parsePackage(packages.get(1)));
+        if (!"twoD".equals(scope) && !jdbc.queryForList("""
+                SELECT 1 FROM wx_3d_scene_revision_resource WHERE tenant_id=? AND scene_id=? AND revision_no=1 LIMIT 1
+                """,actor.tenant(),requireId(sourceId)).isEmpty()) throw bad("光照派生场景只允许另存二维快照");
         // 请求摘要绑定所有落库字段，避免同号修改封面或描述时返回旧结果。
         var fingerprint = json.createArrayNode().add(sourceId).add(requestedRevision).add(templateType)
                 .add(category).add(scope).add(name).add(description).add(cover);
@@ -421,43 +650,116 @@ public class Dim3dSceneService {
         if (!Set.of("local3d", "gis").contains(targetType)) throw bad("目标场景类型无效");
         String description = optional(body, "sceneDesc", 500);
         String category = optional(body, "sceneCategory", 100);
+        Integer requested = body.has("templateVersionNo") ? requiredInt(body, "templateVersionNo") : null;
+        if (requested != null && requested < 1) throw bad("模板版本无效");
+        if ("local3d".equals(targetType) && (body.has("geoAnchor") || body.has("headingDegrees")))
+            throw bad("本地场景不能携带地理锚点或朝向");
+        // 仅请求输入参与摘要。显式版本和默认版本分别绑定，目录升级不会改变原请求的身份。
+        var fingerprint = json.createArrayNode().add(templateSceneId).add(name).add(targetType).add(description).add(category);
+        var requestValues=fingerprint.deepCopy().add(requested);
+        boolean located=body.has("geoAnchor") || body.has("headingDegrees");
+        if (located) requestValues.add(LightingGeoProjection.anchor(body)).add(LightingGeoProjection.heading(body));
+        else requestValues.addNull().addNull();
+        String requestHash=digest(requestValues.toString());
+        var receipts = jdbc.queryForList("""
+                SELECT i.*,s.deleted FROM wx_3d_template_instance i
+                LEFT JOIN wx_3d_scene s ON s.id=i.scene_id AND s.tenant_id=i.tenant_id
+                WHERE i.tenant_id=? AND i.operator_id=? AND i.request_id=?
+                """, actor.tenant(), actor.user(), request);
+        if (!receipts.isEmpty()) {
+            var prior = receipts.get(0);
+            // 早期隔离版本直接序列化锚点。仅允许同一请求的原始摘要作为兼容匹配。
+            if (!requestHash.equals(prior.get("request_hash")) && !(located && digest(fingerprint.deepCopy().add(requested)
+                    .add(body.path("geoAnchor")).add(body.path("headingDegrees")).toString()).equals(prior.get("request_hash"))))
+                throw new ServiceException(409, "实例化请求号已绑定其他内容");
+            if (!"0".equals(Objects.toString(prior.get("deleted")))) throw new ServiceException(404, "实例已不可见");
+            return instanceReceipt(prior.get("scene_id"), templateSceneId, targetType, prior.get("revision_id"), prior.get("version_no"));
+        }
+        // 历史版本没有单独回执。直接沿请求创建人和不可变修订摘要还原旧版，不依赖目录当前状态。
+        var legacy = jdbc.queryForList("""
+                SELECT r.id,r.scene_id,r.request_hash,s.deleted FROM wx_3d_scene_revision r
+                JOIN wx_3d_scene s ON s.id=r.scene_id AND s.tenant_id=r.tenant_id
+                WHERE r.tenant_id=? AND r.create_by=? AND r.request_id=? AND r.revision_no=1
+                """, actor.tenant(), actor.user(), "TPL6:" + request);
+        if (!legacy.isEmpty()) {
+            var prior = legacy.get(0);
+            if (legacy.size()!=1 || requested!=null || body.has("geoAnchor") || body.has("headingDegrees"))
+                throw new ServiceException(409, "旧请求号已绑定其他内容");
+            if (!"0".equals(Objects.toString(prior.get("deleted")))) throw new ServiceException(404, "实例已不可见");
+            var versions = jdbc.queryForList("""
+                    SELECT v.version_no,r.request_hash FROM wx_3d_scene_template_version v
+                    JOIN wx_3d_scene_revision r ON r.tenant_id=v.tenant_id AND r.scene_id=v.template_scene_id AND r.revision_no=v.revision_no
+                    WHERE v.template_scene_id=?
+                    """, requireId(templateSceneId));
+            var matched = versions.stream().filter(v -> digest(fingerprint.deepCopy().add(Objects.toString(v.get("request_hash")))
+                    .toString()).equals(prior.get("request_hash"))).limit(2).toList();
+            if (matched.size()!=1) throw new ServiceException(409, "旧请求号无法唯一定位版本");
+            return instanceReceipt(prior.get("scene_id"), templateSceneId, targetType, prior.get("id"), matched.get(0).get("version_no"));
+        }
         var template = templateForInstantiation(templateSceneId, actor);
+        boolean lighting = "ART_BAKED".equals(template.get("source_type"));
+        if (lighting && requested == null) throw bad("光照模板必须指定版本");
+        if (!lighting && template.get("source_scene_id")==null) throw bad("业务模板缺少来源场景");
         if (!"ONLINE".equals(template.get("status"))) throw new ServiceException(409, "模板当前未上线");
-        // 含三维内容的模板绑定来源坐标系，只允许纯二维模板更换类型。
         boolean twoDOnly = "twoD".equals(template.get("save_scope"));
-        if (!twoDOnly && !targetType.equals(template.get("scene_type"))) {
-            throw bad("含三维内容的模板必须使用来源场景类型");
-        }
-        int publishedVersion = template.get("published_version_no") == null ? 1 : ((Number) template.get("published_version_no")).intValue();
+        boolean geoLighting=lighting && "gis".equals(targetType);
+        if (!geoLighting && (body.has("geoAnchor") || body.has("headingDegrees"))) throw bad("仅地理光照模板接受锚点和朝向");
+        if (!geoLighting && !twoDOnly && !targetType.equals(template.get("scene_type"))) throw bad("含三维内容的模板必须使用来源场景类型");
+        if (!(template.get("published_version_no") instanceof Number published)
+                || requested != null && requested != published.intValue()) throw new ServiceException(409, "模板版本未发布或无权使用");
+        int publishedVersion = published.intValue();
         long ownerTenant = ((Number) template.get("tenant_id")).longValue();
-        var versions = jdbc.queryForList("SELECT revision_no FROM wx_3d_scene_template_version WHERE tenant_id=? AND template_id=? AND version_no=? AND status='READY'",
-                ownerTenant, template.get("id"), publishedVersion);
-        if (versions.size() != 1) throw new ServiceException(409, "模板发布版本不可用");
-        int publishedRevision = ((Number) versions.get(0).get("revision_no")).intValue();
-        var revisions = jdbc.queryForList("SELECT * FROM wx_3d_scene_revision WHERE tenant_id=? AND scene_id=? AND revision_no=?",
-                ownerTenant, requireId(templateSceneId), publishedRevision);
-        if (revisions.size() != 1) throw new ServiceException(500, "模板场景修订不完整");
+        var revisions = jdbc.queryForList("""
+                SELECT r.* FROM wx_3d_scene_template_version v JOIN wx_3d_scene_revision r
+                ON r.tenant_id=v.tenant_id AND r.scene_id=v.template_scene_id AND r.revision_no=v.revision_no
+                WHERE v.tenant_id=? AND v.template_id=? AND v.template_scene_id=? AND v.version_no=? AND v.status='READY'
+                """, ownerTenant, template.get("id"), requireId(templateSceneId), publishedVersion);
+        if (revisions.size() != 1) throw new ServiceException(409, "模板发布版本不可用");
         var sourceRevision = revisionRowWithContent(ownerTenant == actor.tenant() ? actor : new ArtResourceAccess.Actor(actor.user(), ownerTenant), revisions.get(0));
-        String storedRequest = "TPL6:" + request;
-        // 按字段编码幂等内容，区分选择的坐标系，也避免名称或描述中的换行混淆字段边界。
-        String requestHash = digest(json.createArrayNode().add(templateSceneId).add(name).add(targetType)
-                .add(description).add(category).add(Objects.toString(sourceRevision.get("request_hash"))).toString());
-        var replay = jdbc.queryForList("SELECT scene_id,request_hash FROM wx_3d_scene_revision WHERE tenant_id=? AND request_id=?",
-                actor.tenant(), storedRequest);
-        if (!replay.isEmpty()) {
-            var previous = replay.get(0);
-            if (!requestHash.equals(previous.get("request_hash"))) throw new ServiceException(409, "实例化请求号已绑定其他内容");
-            return instanceReceipt(previous.get("scene_id").toString(), templateSceneId, targetType);
+        if (lighting) {
+            var manifests=parsePackage(sourceRevision.get("dependencies_json").toString()).path("lightingTemplate").path("platformManifests");
+            lightingProfiles.require(manifests,geoLighting ? body.path("headingDegrees") : null);
         }
+        if (geoLighting) {
+            // 仅转换派生副本。模板原始米制坐标和两平台资源清单不随目标场景改变。
+            var projected=new LinkedHashMap<>(sourceRevision);
+            var scenePackage=parsePackage(sourceRevision.get("scene_json").toString()).put("sceneType","gis");
+            var three=parsePackage(sourceRevision.get("three_d_json").toString());
+            var deps=parsePackage(sourceRevision.get("dependencies_json").toString());
+            LightingGeoProjection.convert(body,three,deps,defaultSceneCoordinates("gis"));
+            projected.put("scene_json",scenePackage.toString());
+            projected.put("three_d_json",three.toString());
+            projected.put("dependencies_json",deps.toString());
+            sourceRevision=projected;
+        }
+        String storedRequest = "TPL7:" + request;
         long sceneId = IdWorker.getId();
-        List<String> packages = instantiatePackages(sourceRevision, template.get("source_scene_id").toString(),
+        // 先占用请求唯一键，再生成任何业务数据。并发同号等待胜出事务后以当前读取得完整回执。
+        long revision=IdWorker.getId();
+        try {
+            jdbc.update("""
+                    INSERT INTO wx_3d_template_instance(tenant_id,operator_id,request_id,request_hash,template_scene_id,version_no,scene_id,revision_id)
+                    VALUES(?,?,?,?,?,?,?,?)
+                    """, actor.tenant(), actor.user(), request, requestHash, requireId(templateSceneId), publishedVersion, sceneId, revision);
+        } catch (DuplicateKeyException concurrent) {
+            var winner=jdbc.queryForList("""
+                    SELECT i.* FROM wx_3d_template_instance i JOIN wx_3d_scene s
+                    ON s.tenant_id=i.tenant_id AND s.id=i.scene_id AND s.deleted=0
+                    WHERE i.tenant_id=? AND i.operator_id=? AND i.request_id=? FOR UPDATE
+                    """,actor.tenant(),actor.user(),request);
+            if (winner.size()!=1 || !requestHash.equals(winner.get(0).get("request_hash")))
+                throw new ServiceException(409,"实例化请求号已绑定其他内容");
+            var previous=winner.get(0);
+            return instanceReceipt(previous.get("scene_id"),templateSceneId,targetType,previous.get("revision_id"),previous.get("version_no"));
+        }
+        List<String> packages = instantiatePackages(sourceRevision, Objects.toString(template.get("source_scene_id"), templateSceneId),
                 templateSceneId, Long.toString(sceneId), name, twoDOnly ? targetType : null);
         jdbc.update("INSERT INTO wx_3d_scene(id,tenant_id,name,scene_desc,scene_category,scene_type,cover_asset_id,create_by) VALUES(?,?,?,?,?,?,?,?)",
                 sceneId, actor.tenant(), name, description.isEmpty() ? template.get("template_desc") : description,
                 category.isEmpty() ? template.get("category") : category, targetType, template.get("cover_asset_id"), actor.user());
-        long revision = insertRevision(actor, sceneId, 1, 1, packages, storedRequest, requestHash);
-        return Map.of("sceneId", Long.toString(sceneId), "templateSceneId", templateSceneId, "sceneKind", "INSTANCE",
-                "sceneType", targetType, "revisionId", Long.toString(revision), "revisionNo", 1);
+        insertRevision(actor,sceneId,1,1,packages,storedRequest,requestHash,revision);
+        if (lighting) registerLighting(actor.tenant(),sceneId,1,parsePackage(packages.get(3)));
+        return instanceReceipt(sceneId, templateSceneId, targetType, revision, publishedVersion);
     }
 
     /** 授予目标租户使用指定已发布模板版本的权限。共享只开放实例化入口，不改变模板目录租户边界。 */
@@ -516,9 +818,11 @@ public class Dim3dSceneService {
         parameters.add(size); parameters.add(offset);
         String sourceColumn = onlineOnly ? "NULL AS source_scene_id" : "source_scene_id";
         var rows = jdbc.queryForList("SELECT id,template_scene_id," + sourceColumn
-                + ",template_name,template_desc,template_type,scene_type,category,resource_belong,save_scope,cover_asset_id,status,update_time"
+                + ",template_name,template_desc,template_type,scene_type,category,resource_belong,save_scope,cover_asset_id,status,update_time,source_type,current_version_no,published_version_no,previous_published_version_no"
                 + where + " ORDER BY update_time DESC,id DESC LIMIT ? OFFSET ?", parameters.toArray());
-        return new PageResult<>(rows.stream().map(this::templateSummary).toList(), total);
+        var summaries=rows.stream().map(this::templateSummary).toList();
+        addPublishedProfiles(summaries,owner);
+        return new PageResult<>(summaries,total);
     }
 
     /** 合并文件型与快照模板时，两张表使用同一个运营租户和上下线可见范围。 */
@@ -537,12 +841,12 @@ public class Dim3dSceneService {
         String old = """
                 SELECT id,template_name,template_desc,template_type,category,resource_belong,
                        CONCAT('',cover_image_id) cover_image_id,template_file_id,status,NULL template_scene_id,
-                       create_time,update_time,'LEGACY' record_kind,NULL scene_type,NULL save_scope
+                       create_time,update_time,'LEGACY' record_kind,NULL scene_type,NULL save_scope,NULL source_type,NULL current_version_no,NULL published_version_no
                 FROM wx_3d_template WHERE del_flag='0' AND tenant_id=?
                 """;
         String snapshot = """
                 SELECT id,template_name,template_desc,template_type,category,resource_belong,
-                       cover_asset_id,NULL,status,template_scene_id,create_time,update_time,'SNAPSHOT',scene_type,save_scope
+                       cover_asset_id,NULL,status,template_scene_id,create_time,update_time,'SNAPSHOT',scene_type,save_scope,source_type,current_version_no,published_version_no
                 FROM wx_3d_scene_template WHERE deleted=0 AND tenant_id=?
                 """;
         StringBuilder where = new StringBuilder(" FROM (" + old + " UNION ALL " + snapshot + ") t WHERE 1=1");
@@ -557,20 +861,25 @@ public class Dim3dSceneService {
         if (offset >= total) return new PageResult<>(List.of(), total);
         parameters.add(size); parameters.add(offset);
         // 两张表的目录编号可能相同，用来源标记稳定分页边界。
-        var rows = jdbc.queryForList("SELECT id,template_name,template_desc,template_type,category,resource_belong,cover_image_id,template_file_id,status,template_scene_id,update_time,record_kind,scene_type,save_scope"
+        var rows = jdbc.queryForList("SELECT id,template_name,template_desc,template_type,category,resource_belong,cover_image_id,template_file_id,status,template_scene_id,update_time,record_kind,scene_type,save_scope,source_type,current_version_no,published_version_no"
                 + where + order + ", record_kind LIMIT ? OFFSET ?", parameters.toArray());
-        return new PageResult<>(rows.stream().map(this::combinedTemplateSummary).toList(), total);
+        var summaries=rows.stream().map(this::combinedTemplateSummary).toList();
+        addPublishedProfiles(summaries,owner);
+        return new PageResult<>(summaries,total);
     }
 
     /**
      * 按运营目录的当前发布指针读取快照。一次联接固定目录、版本和修订，
      * 避免上下线或发布切换发生在多次查询之间时混用不同版本和状态。
      */
-    public Map<String, Object> templateApplication(String id) {
+    public Map<String, Object> templateApplication(String id) { return templateApplication(id,null); }
+
+    /** 应用只消费线上版本，显式版本不得用来绕过已发布指针。 */
+    public Map<String, Object> templateApplication(String id, Integer version) {
         var consumer = access.actor();
         long owner = access.templateCatalogOwner();
         var rows = jdbc.queryForList("""
-                SELECT r.*, t.template_name, t.scene_type
+                SELECT r.*, t.template_name, t.scene_type, t.published_version_no,t.current_version_no,t.source_type
                 FROM wx_3d_scene_template t
                 JOIN wx_3d_scene_template_version v ON v.tenant_id=t.tenant_id AND v.template_id=t.id
                     AND v.template_scene_id=t.template_scene_id AND v.version_no=t.published_version_no AND v.status='READY'
@@ -580,25 +889,51 @@ public class Dim3dSceneService {
                 """, requireId(id), owner);
         if (rows.size() != 1) throw new ServiceException(404, "模板已下线或发布快照不可用");
         var row = rows.get(0);
+        if (version!=null && !version.equals(row.get("published_version_no"))) throw new ServiceException(409,"模板版本已变更");
         // 共享正文仍按模板所有者读取。无需变更请求的登录租户或访问来源场景详情。
         return Map.of("sceneId", row.get("scene_id").toString(), "name", row.get("template_name"),
-                "sceneType", row.get("scene_type"), "publishedRevision", revision(new ArtResourceAccess.Actor(consumer.user(), owner), row));
+                "templateSceneId",row.get("scene_id").toString(),"templateVersionNo",row.get("published_version_no"),
+                "publishedVersionNo",row.get("published_version_no"),"currentVersionNo",row.get("current_version_no"),
+                "sourceType",row.get("source_type"),"sceneType", row.get("scene_type"), "publishedRevision", revision(new ArtResourceAccess.Actor(consumer.user(), owner), row));
     }
 
-    /** 查询快照模板详情并回读独立四包；来源场景只返回身份，不暴露其当前正文。 */
+    /** 查询同租户快照模板的当前编辑版本。模板正文来自独立的场景修订。 */
     public Map<String, Object> templateInfo(String id) {
         return templateInfo(id, true);
     }
 
-    /** 基础信息弹窗无需加载首版四包，原详情调用默认继续包含完整修订。 */
-    public Map<String, Object> templateInfo(String id, boolean includeRevision) {
+    /** 基础信息弹窗可省略四包查询，完整详情沿目录返回的编辑版本读取。 */
+    public Map<String, Object> templateInfo(String id, boolean includeRevision) { return templateInfo(id,includeRevision,null); }
+
+    /** 管理端允许按历史版本复核清单，目录指针仍展示真实值。 */
+    public Map<String, Object> templateInfo(String id, boolean includeRevision, Integer version) {
         var actor = access.actor();
         var row = template(id, actor, false);
         var result = templateSummary(row);
-        if (!includeRevision) return result;
-        var revisions = jdbc.queryForList("SELECT * FROM wx_3d_scene_revision WHERE tenant_id=? AND scene_id=? AND revision_no=1", actor.tenant(), row.get("template_scene_id"));
+        int currentVersion = version==null ? ((Number) row.get("current_version_no")).intValue() : version;
+        if (currentVersion<1) throw bad("模板版本无效");
+        result.put("templateVersionNo",currentVersion);
+        if (!includeRevision && version==null) return result;
+        // 固定刚才读到的编辑版本，确保摘要和正文对应。仅未建立版本记录的历史首版允许直接读修订 1。
+        var revisions = jdbc.queryForList("""
+                SELECT r.*,v.operation_id FROM wx_3d_scene_template t
+                LEFT JOIN wx_3d_scene_template_version v ON v.tenant_id=t.tenant_id AND v.template_id=t.id
+                    AND v.template_scene_id=t.template_scene_id AND v.version_no=?
+                JOIN wx_3d_scene_revision r ON r.tenant_id=t.tenant_id AND r.scene_id=t.template_scene_id
+                    AND r.revision_no=COALESCE(v.revision_no, CASE WHEN ?=1 AND NOT EXISTS (
+                        SELECT 1 FROM wx_3d_scene_template_version existing
+                        WHERE existing.tenant_id=t.tenant_id AND existing.template_id=t.id
+                    ) THEN 1 END)
+                WHERE t.id=? AND t.tenant_id=? AND t.deleted=0
+                """, currentVersion, currentVersion, row.get("id"), actor.tenant());
         if (revisions.size() != 1) throw new ServiceException(500, "模板场景修订不完整");
-        result.put("currentRevision", revision(actor, revisions.get(0)));
+        if (includeRevision) result.put("currentRevision", revision(actor, revisions.get(0)));
+        if ("ART_BAKED".equals(row.get("source_type"))) {
+            String receipt=jdbc.queryForObject("SELECT receipt_json FROM wx_3d_lighting_operation WHERE operation_id=? AND tenant_id=?",
+                    String.class,revisions.get(0).get("operation_id"),actor.tenant());
+            addProfile(result,parsePackage(receipt).path("platformManifests"));
+            result.putAll(json.convertValue(parsePackage(receipt), new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
+        }
         return result;
     }
 
@@ -609,10 +944,11 @@ public class Dim3dSceneService {
         String name = text(body, "templateName", 100).trim();
         String description = optional(body, "templateDesc", 500).trim();
         String type = normalizeTemplateType(text(body, "templateType", 32));
-        String category = text(body, "category", 100).trim();
+        String category = "LIGHTING".equals(type) ? optional(body,"category",100) : text(body, "category", 100).trim();
         // 字典远程校验在获取目录行锁前完成。
         validateTemplateClassification(type, category);
         var current = template(id, actor, true);
+        if ("LIGHTING".equals(type) != "ART_BAKED".equals(current.get("source_type"))) throw bad("不能切换模板来源");
         String previousCover = Objects.toString(current.get("cover_asset_id"), "");
         String cover = body.has("coverAssetId") ? optional(body, "coverAssetId", 32).trim() : previousCover;
         if (name.equals(current.get("template_name")) && description.equals(current.get("template_desc"))
@@ -637,7 +973,8 @@ public class Dim3dSceneService {
 
     /** 另存和编辑都按所选模板类型对应的系统字典验证分类。 */
     private void validateTemplateClassification(String type, String category) {
-        if (!Set.of("INDUSTRY", "EXHIBITION").contains(type)) throw bad("模板类型无效");
+        if ("LIGHTING".equals(type) && category.isBlank()) return;
+        if (!Set.of("INDUSTRY", "EXHIBITION","LIGHTING").contains(type)) throw bad("模板类型无效");
         String dictionary = "dim3d_template_" + type.toLowerCase(Locale.ROOT);
         if (!Boolean.TRUE.equals(dictionaries.validateDictDataList(dictionary, List.of(category)).getCheckedData()))
             throw bad("模板分类无效");
@@ -744,7 +1081,11 @@ public class Dim3dSceneService {
     }
 
     private long insertRevision(ArtResourceAccess.Actor actor, long id, int number, int schema, List<String> packages, String request, String hash) {
-        long revision = IdWorker.getId();
+        return insertRevision(actor,id,number,schema,packages,request,hash,IdWorker.getId());
+    }
+
+    /** 实例化回执已预留编号时，修订与回执必须使用同一标识。 */
+    private long insertRevision(ArtResourceAccess.Actor actor,long id,int number,int schema,List<String> packages,String request,String hash,long revision) {
         SceneRevisionContent content = sceneContentDualWriteEnabled(actor.tenant())
                 ? ensureSceneRevisionContent(actor.tenant(), schema, packages) : null;
         if (content == null) {
@@ -1257,13 +1598,51 @@ public class Dim3dSceneService {
         return templateReceipt(row.get("id").toString(), row.get("template_scene_id").toString(), row.get("scene_type"), row.get("save_scope"));
     }
 
-    private Map<String, Object> instanceReceipt(String sceneId, String templateSceneId, Object sceneType) {
-        return Map.of("sceneId", sceneId, "templateSceneId", templateSceneId, "sceneKind", "INSTANCE", "sceneType", sceneType, "revisionNo", 1);
+    private Map<String, Object> instanceReceipt(Object sceneId, String templateSceneId, String sceneType, Object revision, Object version) {
+        return Map.of("sceneId", sceneId.toString(), "templateSceneId", templateSceneId, "sceneKind", "INSTANCE",
+                "sceneType", sceneType, "revisionId", revision.toString(), "revisionNo", 1, "templateVersionNo", version);
+    }
+
+    /** 将数据库四包或回执解析成对象，拒绝缺失或损坏的记录。 */
+    private ObjectNode parsePackage(String value) {
+        try { return (ObjectNode)json.readTree(value); }
+        catch (Exception e) { throw bad("场景包或回执格式错误"); }
     }
 
     private Map<String, Object> templateReceipt(String id, String sceneId, Object sceneType, Object scope) {
         return Map.of("templateId", id, "templateSceneId", sceneId, "sceneId", sceneId,
                 "sceneKind", "TEMPLATE", "sceneType", sceneType, "saveScope", scope);
+    }
+
+    /** 一次批量读取当前发布的回执，避免逐行读取场景正文或错用未上线的编辑版本。 */
+    private void addPublishedProfiles(List<Map<String,Object>> summaries,long owner) {
+        var targets=new HashMap<String,Map<String,Object>>();
+        for (var row:summaries) {
+            if (!"ART_BAKED".equals(row.get("sourceType"))) continue;
+            row.put("lightingGisVerified",false);
+            row.put("lightingGeoHeadingDegrees",List.of());
+            if (row.get("publishedVersionNo")!=null)
+                targets.put(row.get("templateId")+":"+row.get("publishedVersionNo"),row);
+        }
+        if (targets.isEmpty()) return;
+        var ids=targets.values().stream().map(row->Long.valueOf(row.get("templateId").toString())).toList();
+        var receipts=new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(jdbc).queryForList("""
+                SELECT v.template_id,v.version_no,o.receipt_json FROM wx_3d_scene_template_version v
+                JOIN wx_3d_lighting_operation o ON o.tenant_id=v.tenant_id AND o.operation_id=v.operation_id
+                JOIN wx_3d_scene_template t ON t.tenant_id=v.tenant_id AND t.id=v.template_id AND t.published_version_no=v.version_no
+                WHERE v.tenant_id=:owner AND v.template_id IN (:ids) AND v.status='READY'
+                """,Map.of("owner",owner,"ids",ids));
+        for (var receipt:receipts) {
+            var row=targets.get(receipt.get("template_id")+":"+receipt.get("version_no"));
+            if (row!=null) addProfile(row,parsePackage(receipt.get("receipt_json").toString()).path("platformManifests"));
+        }
+    }
+
+    private void addProfile(Map<String,Object> row,JsonNode manifests) {
+        var profile=lightingProfiles.support(LightingProfiles.pair(manifests));
+        row.put("lightingProfile",profile);
+        row.put("lightingGisVerified",profile.geoHeadingDegrees().contains(0));
+        row.put("lightingGeoHeadingDegrees",profile.geoHeadingDegrees());
     }
 
     private Map<String, Object> templateSummary(Map<String, Object> row) {
@@ -1272,7 +1651,9 @@ public class Dim3dSceneService {
         // 运营目录及有权读取详情的租户保留来源身份，公共模板摘要不投影来源草稿编号。
         if (row.get("source_scene_id") != null) out.put("sourceSceneId", row.get("source_scene_id").toString());
         out.put("templateName", row.get("template_name"));
-        out.put("templateDesc", row.get("template_desc")); out.put("templateType", row.get("template_type"));
+        out.put("templateDesc", row.get("template_desc"));
+        out.put("sourceType",row.get("source_type"));
+        out.put("templateType","LIGHTING".equals(row.get("template_type")) ? "dim3d_template_lighting" : row.get("template_type"));
         out.put("sceneType", row.get("scene_type")); out.put("category", row.get("category"));
         out.put("resourceBelong", row.get("resource_belong")); out.put("saveScope", row.get("save_scope"));
         out.put("coverAssetId", row.get("cover_asset_id")); out.put("status", row.get("status"));
@@ -1286,11 +1667,14 @@ public class Dim3dSceneService {
         Map<String, Object> out = new LinkedHashMap<>();
         String id = row.get("id").toString(); out.put("id", id); out.put("templateId", id);
         out.put("templateName", row.get("template_name")); out.put("templateDesc", row.get("template_desc"));
-        out.put("templateType", row.get("template_type")); out.put("category", row.get("category"));
+        out.put("sourceType", row.get("source_type"));
+        out.put("templateType", "LIGHTING".equals(row.get("template_type")) ? "dim3d_template_lighting" : row.get("template_type")); out.put("category", row.get("category"));
         out.put("resourceBelong", row.get("resource_belong")); out.put("coverImageId", row.get("cover_image_id"));
         out.put("templateFileId", Objects.toString(row.get("template_file_id"), null)); out.put("status", row.get("status"));
         out.put("templateSceneId", Objects.toString(row.get("template_scene_id"), null)); out.put("recordKind", row.get("record_kind"));
         if ("SNAPSHOT".equals(row.get("record_kind"))) {
+            out.put("currentVersionNo", row.get("current_version_no"));
+            out.put("publishedVersionNo", row.get("published_version_no"));
             out.put("sceneType", row.get("scene_type"));
             out.put("saveScope", row.get("save_scope"));
         }

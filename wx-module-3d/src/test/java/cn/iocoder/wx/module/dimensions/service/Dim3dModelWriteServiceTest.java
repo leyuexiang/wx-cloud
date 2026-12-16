@@ -62,6 +62,8 @@ class Dim3dModelWriteServiceTest {
                     expires_at TIMESTAMP,error_code VARCHAR(64))
                 """);
         jdbc.execute("CREATE TABLE wx_3d_resource_import(operation_id VARCHAR(36),status VARCHAR(24),cancel_requested BOOLEAN)");
+        // 资源删除需同时核验草稿与发布固定引用。
+        jdbc.execute("CREATE TABLE wx_3d_scene_revision_resource(resource_id BIGINT NOT NULL)");
         jdbc.execute("CREATE TABLE wx_3d_scene_publication_resource(id BIGINT PRIMARY KEY,resource_id BIGINT,resource_revision BIGINT)");
         for (String table : List.of("wx_3d_icon", "wx_3d_template")) {
             jdbc.execute("CREATE TABLE " + table + "(id BIGINT,resource_id BIGINT,tenant_id VARCHAR(20),del_flag CHAR,status VARCHAR(16))");

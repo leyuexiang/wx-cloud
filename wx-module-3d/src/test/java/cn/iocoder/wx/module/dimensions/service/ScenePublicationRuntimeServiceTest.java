@@ -22,6 +22,36 @@ class ScenePublicationRuntimeServiceTest {
     private final ScenePublicationRuntimeService runtime = new ScenePublicationRuntimeService();
 
     /** 构造两个大整数编号和旧绑定镜像，覆盖选择性依赖、去重和票据失效。 */
+    /** 桌面签发投影必须同时覆盖嵌套编号；相同缓存随后供网页读取时仍返回原网页编号。 */
+    @Test void desktopProjectionDoesNotMutateWebSnapshot() throws Exception {
+        ReflectionTestUtils.setField(runtime,"tickets",tickets);
+        ReflectionTestUtils.setField(runtime,"files",files);
+        ReflectionTestUtils.setField(runtime,"images",images);
+        ReflectionTestUtils.setField(runtime,"json",json);
+        Map<String,Object> identity=Map.of("publicationId","PUB-1","sceneId","13","revisionNo",2,"sourceHash","fixed");
+        var snapshot=new java.util.HashMap<>(identity);
+        snapshot.put("sceneJson","{}");snapshot.put("twoDJson","{}");
+        snapshot.put("threeDJson","""
+                {"objects":[{"instanceId":"123","resourceRefKeys":["model"]}]}
+                """);
+        snapshot.put("dependenciesJson","""
+                {"resources":[{"resourceKey":"model","kind":"unity-model","assetId":"12","metadata":{"assetId":"12"}}]}
+                """);
+        for (String platform:List.of("StandaloneWindows64","WebGL")) {
+            String id="WebGL".equals(platform)?"12":"14";
+            var grant=new ScenePublicationTicketService.ResourceGrant("PUB-1",9,Instant.now().plusSeconds(60),platform);
+            when(tickets.verify(platform)).thenReturn(identity);
+            when(tickets.consumeSnapshot(platform)).thenReturn(snapshot);
+            when(tickets.authorizeResources(platform)).thenReturn(grant);
+            when(files.batch(grant,Set.of("model"))).thenReturn(List.of(Map.of("resourceKey","model","resourceId",id,"assetId",id,
+                    "revision","1","contentHash","a".repeat(64),"manifestSha256","b".repeat(64))));
+            var result=json.valueToTree(runtime.dependencies(platform,json.createArrayNode().add("123")));
+            var resource=json.readTree(result.path("items").get(0).path("resources").get(0).asText());
+            assertEquals(id,resource.path("assetId").asText());
+            assertEquals(id,resource.path("metadata").path("assetId").asText());
+        }
+    }
+
     @Test
     void splitsVerifiedSnapshotAndReturnsOnlyActivatedInstances() throws Exception {
         ReflectionTestUtils.setField(runtime, "tickets", tickets);

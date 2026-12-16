@@ -160,17 +160,27 @@ class Dim3dSceneControllerTest {
         when(publication.capabilities()).thenReturn(Map.of("protocol", "fixed-ticket-v1"));
         when(publication.publishCurrent("2122269441737682946", 5, "request-stable"))
                 .thenReturn(Map.of("publicationId", "PUB-10", "revisionNo", 5, "alreadyPublished", true));
-        when(tickets.issue("PUB-10", 300)).thenReturn(Map.of("token", "test-only-token", "scope", "READ"));
+        // 旧页面不带平台时只签发网页票据，桌面端必须显式指定自己的平台。
+        when(tickets.issue("PUB-10", 300, "WebGL")).thenReturn(Map.of("platform", "WebGL", "scope", "READ"));
+        when(tickets.issue("PUB-10", 600, "StandaloneWindows64")).thenReturn(Map.of("platform", "StandaloneWindows64", "scope", "READ"));
         mvc.perform(get("/dim3d/scene/publication/capabilities")).andExpect(jsonPath("$.data.protocol").value("fixed-ticket-v1"));
         mvc.perform(post("/dim3d/scene/publication/publish-current").param("sceneId", "2122269441737682946").param("revisionNo", "5").param("requestId", "request-stable"))
                 .andExpect(jsonPath("$.data.alreadyPublished").value(true));
-        mvc.perform(post("/dim3d/scene/publication/PUB-10/ticket")).andExpect(header().string("Cache-Control", "no-store"));
+        mvc.perform(post("/dim3d/scene/publication/PUB-10/ticket"))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.platform").value("WebGL"));
+        mvc.perform(post("/dim3d/scene/publication/PUB-10/ticket")
+                        .param("platform", "StandaloneWindows64").param("expiresInSeconds", "600"))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.data.platform").value("StandaloneWindows64"));
         String guard = "@ss.hasAnyRoles('super_admin','tenant_admin')";
         assertEquals(guard, Dim3dSceneController.class.getDeclaredMethod("publishCurrent", String.class, int.class, String.class).getAnnotation(PreAuthorize.class).value());
         assertEquals(guard, Dim3dSceneController.class.getDeclaredMethod("publicationCapabilities").getAnnotation(PreAuthorize.class).value());
-        var issue = Dim3dSceneController.class.getDeclaredMethod("issuePublicationTicket", String.class, int.class, jakarta.servlet.http.HttpServletResponse.class);
+        var issue = Dim3dSceneController.class.getDeclaredMethod("issuePublicationTicket", String.class, int.class, String.class, jakarta.servlet.http.HttpServletResponse.class);
         assertEquals(guard, issue.getAnnotation(PreAuthorize.class).value());
-        assertEquals(false, issue.getAnnotation(cn.iocoder.wx.framework.apilog.core.annotation.ApiAccessLog.class).responseEnable());
+        var accessLog = issue.getAnnotation(cn.iocoder.wx.framework.apilog.core.annotation.ApiAccessLog.class);
+        assertEquals(false, accessLog.requestEnable());
+        assertEquals(false, accessLog.responseEnable());
     }
     @Test void publicationRoutesDelegateToService() throws Exception {
         var scene = mock(Dim3dSceneService.class);

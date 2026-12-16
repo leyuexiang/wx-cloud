@@ -35,6 +35,8 @@ class ArtResourceTransactionTest {
         db.execute("ALTER TABLE wx_3d_resource ADD (upload_source VARCHAR(24), unity_project_key VARCHAR(64), unity_resource_id BIGINT, unity_prefab_guid VARCHAR(32))");
         db.execute("ALTER TABLE wx_3d_resource ADD unity_active_resource_id BIGINT GENERATED ALWAYS AS (CASE WHEN del_flag='0' THEN unity_resource_id ELSE NULL END)");
         db.execute("CREATE UNIQUE INDEX test_unity_binding ON wx_3d_resource(resource_scope,tenant_id,unity_project_key,unity_active_resource_id)");
+        // 旧单模型也可能被后续草稿引用，删除必须查询所有格式的保留关系。
+        db.execute("CREATE TABLE wx_3d_scene_revision_resource(resource_id BIGINT NOT NULL)");
         db.execute("CREATE TABLE wx_3d_scene_publication_resource(id BIGINT PRIMARY KEY,resource_id BIGINT,resource_revision BIGINT)");
         for(String table:List.of("wx_3d_model","wx_3d_icon","wx_3d_template"))db.execute("CREATE TABLE "+table+"(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),del_flag CHAR DEFAULT '0',status VARCHAR(16) DEFAULT 'ONLINE')");
         db.execute("ALTER TABLE wx_3d_model ADD resource_belong VARCHAR(12)");
@@ -68,6 +70,63 @@ class ArtResourceTransactionTest {
         commit=json.readTree("{\"manifestPath\":\"manifest.json\",\"manifestSha256\":\""+hash+"\",\"contentHash\":\""+manifest.get("contentHash").asText()+"\",\"contentFormat\":\"unity.assetbundle.v1\",\"platform\":\"WebGL\",\"appCompatibility\":\"test\"}");
         when(store.readManifest(anyString(),eq("manifest.json"))).thenReturn(manifestBytes);
     }
+    @Test void legacyModelVersionComesOnlyFromFrozenCatalogAndBinding() throws Exception {
+        var catalog=json.createObjectNode().put("platform","WebGL");
+        var owner=catalog.putArray("resources").addObject().put("assetName","car").put("key","model/23")
+                .put("unityProjectKey","project").put("legacyId","23").put("unityPrefabGuid","a".repeat(32))
+                .put("resourceVersion","mesh-v1");
+        byte[] data=json.writeValueAsBytes(catalog);
+        var manifest=(ObjectNode)json.readTree(manifestBytes);
+        for (var item:manifest.path("files")) if ("catalog.json".equals(item.path("path").asText()))
+            ((ObjectNode)item).put("size",Integer.toString(data.length)).put("sha256",ArtResourceManifestVerifier.sha256(data));
+        manifest.put("contentHash",verifier.canonicalHash(manifest));
+        byte[] bytes=json.writeValueAsBytes(manifest);
+        var snapshot=json.createObjectNode().put("platform","WebGL").put("content_format","unity.assetbundle.v1")
+                .put("id",id()).put("unity_project_key","project").put("unity_resource_id","23").put("unity_prefab_guid","a".repeat(32))
+                .put("storage_prefix","resources/frozen/").put("manifest_path","manifest.json")
+                .put("manifest_sha256",ArtResourceManifestVerifier.sha256(bytes)).put("content_hash",manifest.path("contentHash").asText());
+        when(store.readManifest("resources/frozen/","manifest.json")).thenReturn(bytes);
+        when(store.readManifest("resources/frozen/","catalog.json")).thenReturn(data);
+        assertEquals("mesh-v1",LightingSourceVerifier.singleVersion(snapshot,store,verifier,"model/23"));
+        assertThrows(ServiceException.class,()->LightingSourceVerifier.singleVersion(snapshot,store,verifier,"model/24"));
+        for (var field:List.of("platform","unity_project_key","unity_resource_id","unity_prefab_guid","manifest_sha256","content_hash")) {
+            var forged=snapshot.deepCopy().put(field,"changed");
+            assertThrows(ServiceException.class,()->LightingSourceVerifier.singleVersion(forged,store,verifier,"model/23"));
+        }
+        owner.put("resourceVersion","mesh-v2");
+        when(store.readManifest("resources/frozen/","catalog.json")).thenReturn(json.writeValueAsBytes(catalog));
+        assertThrows(ServiceException.class,()->LightingSourceVerifier.singleVersion(snapshot,store,verifier,"model/23"));
+    }
+
+    @Test void lightingLeaseReplayAndExpiry() throws Exception {
+        var request=json.createObjectNode().put("operationId",UUID.randomUUID().toString())
+                .put("operationType","CREATE").put("resourceScope","GLOBAL_SYSTEM");
+        request.putObject("metadata").put("resourceName","light").put("resourceType","LIGHTING").put("assetName","light");
+        operation=resources.create(request);
+        prepare(operation);
+        ((ObjectNode)commit).put("contentFormat",ArtResourceManifestVerifier.LIGHTING);
+        var state=(ObjectNode)json.readTree(db.queryForObject(
+                "SELECT candidate_descriptor FROM wx_3d_resource_operation WHERE id=?",String.class,op()));
+        state.set("commit",commit);
+        long lease=Instant.now().getEpochSecond()+300;
+        state.put("leaseUntil",lease);
+        db.update("UPDATE wx_3d_resource_operation SET status='VERIFYING',candidate_descriptor=? WHERE id=?",state.toString(),op());
+        assertEquals(Instant.ofEpochSecond(lease).toString(),tx.commit(op(),commit).get("leaseUntil"));
+        verify(store,never()).readManifest(anyString(),anyString());
+        state.put("leaseUntil",0);
+        db.update("UPDATE wx_3d_resource_operation SET candidate_descriptor=? WHERE id=?",state.toString(),op());
+        // 租约到期后重新读取清单，此处故意使用不匹配的模型清单。
+        assertThrows(ServiceException.class,()->tx.commit(op(),commit));
+        verify(store).readManifest(anyString(),anyString());
+        db.update("UPDATE wx_3d_resource_operation SET expires_at='2020-01-01 00:00:00' WHERE id=?",op());
+        assertEquals("EXPIRED",resources.operation(op()).get("status"));
+        db.update("UPDATE wx_3d_resource_operation SET status='VERIFYING' WHERE id=?",op());
+        var replay=resources.create(request);
+        assertEquals("EXPIRED",replay.get("status"));
+        assertFalse(replay.containsKey("leaseUntil"));
+        assertThrows(ServiceException.class,()->tx.commit(op(),commit));
+    }
+
     String op(){return operation.get("operationId").toString();}
     String id(){return operation.get("resourceId").toString();}
 
@@ -277,6 +336,17 @@ class ArtResourceTransactionTest {
         assertEquals(1L, db.queryForObject("SELECT current_revision FROM wx_3d_resource WHERE id=?", Long.class, id()));
         assertEquals("FAILED", db.queryForObject("SELECT status FROM wx_3d_resource_operation WHERE id=?", String.class, deletion.get("operationId")));
         assertEquals("2030001020", db.queryForObject("SELECT error_code FROM wx_3d_resource_operation WHERE id=?", String.class, deletion.get("operationId")));
+    }
+
+    /** 即便当前格式是普通单模型，已登记过历史修订也不能绕开删除保护。 */
+    @Test void revisionPinProtectsLegacyModel() throws Exception {
+        tx.commit(op(),commit);
+        db.update("INSERT INTO wx_3d_scene_revision_resource VALUES(?)",Long.parseLong(id()));
+        var deletion=resources.create(json.createObjectNode().put("operationId",UUID.randomUUID().toString())
+                .put("operationType","DELETE").put("resourceId",id()).put("expectedRevision","1"));
+        assertEquals(2030001020,assertThrows(ServiceException.class,
+                ()->tx.commit(deletion.get("operationId").toString(),json.createObjectNode())).getCode());
+        assertEquals("0",db.queryForObject("SELECT del_flag FROM wx_3d_resource WHERE id=?",String.class,id()));
     }
 
     @Test void resourceWithoutPublicationReferencesCanStillBeDeleted() throws Exception {

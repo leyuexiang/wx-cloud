@@ -14,27 +14,81 @@ import java.util.*;
 /** 发布事务内固定受管资源的已提交元数据；不在持锁期间访问对象存储。 */
 @Service
 public class ScenePublicationDependencyService {
+    @Resource private LightingProfiles lightingProfiles=new LightingProfiles();
     @Resource private JdbcTemplate jdbc;
     @Resource private ArtResourceManifestVerifier parser;
     @Resource private ScenePublicationImageService images;
     private static final Set<String> FORMATS = Set.of("unity.assetbundle.v1", ArtResourceBindingManifest.FORMAT, "model.gltf.v1", "model.glb.v1");
 
     public record Pin(String key, long resource, long revision, String hash, String manifestHash,
-                      String operation, String scope, String owner, String snapshot) {}
+                      String operation, String scope, String owner, String snapshot,String platform) {}
     private record Request(String key, long resource, Long revision, String hash, String manifestHash) {}
 
     /** 回退时以原发布引用覆盖缺省版本，避免历史回退跟随资源当前指针。 */
     public List<Pin> resolve(String dependencies, long tenant, String sourcePublication) {
-        JsonNode resources = parse(dependencies).path("resources");
+        JsonNode root=parse(dependencies);
+        if (!root.has("lightingTemplate")) return resolvePlatform(root.path("resources"),tenant,sourcePublication,"WebGL",null);
+        return lightingPins(root,tenant,sourcePublication);
+    }
+
+    /** 双端以同一逻辑键集展开，普通编辑新增资源仍只使用旧的网页授权，禁止假定存在桌面版本。 */
+    List<Pin> lightingPins(JsonNode root,long tenant,String sourcePublication) {
+        var lighting=root.path("lightingTemplate");
+        String lightKey=field(lighting,"lightingResourceKey");
+        var manifests=lighting.path("platformManifests");
+        if (lightKey.isBlank() || !manifests.isObject() || manifests.size()!=2) throw invalid();
+        lightingProfiles.require(manifests,lighting.has("geoAnchor") ? lighting.path("headingDegrees") : null);
+        Map<String,String> webIds=new HashMap<>();
+        Set<String> desktopKeys=new HashSet<>();
+        List<Pin> result=new ArrayList<>();
+        for (String platform:List.of("StandaloneWindows64","WebGL")) {
+            var manifest=manifests.path(platform);
+            var entries=manifest.path("resources");
+            if (!entries.isArray() || entries.size()<2 || entries.size()>256) throw invalid();
+            var selected=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode();
+            for (var entry:entries) {
+                String key=field(entry,"resourceKey");
+                if (!entry.isObject() || !entry.has("revision") || !entry.has("contentHash") || !entry.has("manifestSha256")) throw invalid();
+                if ("WebGL".equals(platform)) webIds.put(key,field(entry,"assetId")); else desktopKeys.add(key);
+                var resource=(com.fasterxml.jackson.databind.node.ObjectNode)entry.deepCopy();
+                selected.add(resource.put("kind",key.equals(lightKey)?"LIGHTING":"unity-model"));
+            }
+            if ("WebGL".equals(platform)) {
+                if (!webIds.keySet().equals(desktopKeys) || !webIds.containsKey(lightKey)) throw invalid();
+                for (var entry:root.path("resources")) {
+                    String key=field(entry,"resourceKey");
+                    if (!webIds.containsKey(key)) selected.add(entry);
+                    else if (key.equals(lightKey) || !webIds.get(key).equals(field(entry,"assetId"))
+                            || !"unity-model".equals(field(entry,"kind"))) throw invalid();
+                }
+            }
+            result.addAll(resolvePlatform(selected,tenant,sourcePublication,platform,lightKey));
+        }
+        return result;
+    }
+
+    /** 草稿与模板版本复用同一套修订引用，调用方在写入四包的事务中登记。 */
+    void saveRevision(long tenant,long scene,int revision,List<Pin> pins) {
+        if (pins.isEmpty()) return;
+        jdbc.batchUpdate("""
+                INSERT INTO wx_3d_scene_revision_resource(tenant_id,scene_id,revision_no,platform,resource_key,resource_id,resource_revision,operation_id)
+                VALUES(?,?,?,?,?,?,?,?)
+                """,pins,256,(st,pin)->{
+            st.setLong(1,tenant); st.setLong(2,scene); st.setInt(3,revision); st.setString(4,pin.platform());
+            st.setString(5,pin.key()); st.setLong(6,pin.resource()); st.setLong(7,pin.revision()); st.setString(8,pin.operation());
+        });
+    }
+
+    private List<Pin> resolvePlatform(JsonNode resources,long tenant,String sourcePublication,String platform,String lightKey) {
         if (!resources.isArray() || resources.size() > 256) throw invalid();
         if (resources.isEmpty()) return List.of();
         Map<String, Pin> previous = new HashMap<>();
         if (sourcePublication != null) {
-            for (var row : jdbc.queryForList("SELECT * FROM wx_3d_scene_publication_resource WHERE publication_id=? AND tenant_id=?", sourcePublication, tenant)) {
+            for (var row : jdbc.queryForList("SELECT * FROM wx_3d_scene_publication_resource WHERE publication_id=? AND tenant_id=? AND platform=?", sourcePublication, tenant,platform)) {
                 Pin pin = new Pin(row.get("resource_key").toString(), ((Number) row.get("resource_id")).longValue(),
                         ((Number) row.get("resource_revision")).longValue(), row.get("content_hash").toString(),
                         row.get("manifest_sha256").toString(), row.get("operation_id").toString(),
-                        row.get("resource_scope").toString(), row.get("resource_tenant_id").toString(), text(row.get("snapshot_json")));
+                        row.get("resource_scope").toString(), row.get("resource_tenant_id").toString(), text(row.get("snapshot_json")),platform);
                 previous.put(pin.key(), pin);
             }
         }
@@ -52,7 +106,7 @@ public class ScenePublicationDependencyService {
                 imageIds.add(ScenePublicationImageService.fileId(field(item, "assetId")));
                 continue;
             }
-            if (!"unity-model".equals(kind)) throw invalid();
+            if (!(key.equals(lightKey) ? "LIGHTING" : "unity-model").equals(kind)) throw invalid();
             long id = positive(field(item, "assetId"));
             Long revision = item.has("revision") ? positive(field(item, "revision")) : null;
             String hash = optionalDigest(item, "contentHash"), manifestHash = optionalDigest(item, "manifestSha256");
@@ -83,7 +137,7 @@ public class ScenePublicationDependencyService {
         LinkedHashMap<String, Request> identities = new LinkedHashMap<>();
         for (Request request : requests) {
             var row = current.get(request.resource());
-            if (!"MODEL".equals(row.get("resource_type"))) throw invalid();
+            if (!(request.key().equals(lightKey)?"LIGHTING":"MODEL").equals(row.get("resource_type"))) throw invalid();
             long revision = request.revision() == null ? ((Number) row.get("current_revision")).longValue() : request.revision();
             if (revision < 1) throw invalid();
             revisions.put(request.key(), revision);
@@ -118,7 +172,8 @@ public class ScenePublicationDependencyService {
                     || !ArtResourceManifestVerifier.digest(hash) || !ArtResourceManifestVerifier.digest(manifestHash)
                     || request.hash() != null && !request.hash().equals(hash)
                     || request.manifestHash() != null && !request.manifestHash().equals(manifestHash)
-                    || !FORMATS.contains(field(snapshot, "content_format")) || !"WebGL".equals(field(snapshot, "platform"))
+                    || !(request.key().equals(lightKey) ? ArtResourceManifestVerifier.LIGHTING.equals(field(snapshot,"content_format"))
+                    : FORMATS.contains(field(snapshot,"content_format"))) || !platform.equals(field(snapshot, "platform"))
                     || field(snapshot, "app_compatibility").isBlank() || field(snapshot, "app_compatibility").length() > 128) throw invalid();
             String prefix = field(snapshot, "storage_prefix"), path = field(snapshot, "manifest_path");
             try {
@@ -127,7 +182,7 @@ public class ScenePublicationDependencyService {
                 ArtResourceManifestVerifier.requirePath(path);
             } catch (Exception error) { throw invalid(); }
             result.add(new Pin(request.key(), request.resource(), revision, hash, manifestHash,
-                    operation.get("id").toString(), row.get("resource_scope").toString(), row.get("tenant_id").toString(), saved));
+                    operation.get("id").toString(), row.get("resource_scope").toString(), row.get("tenant_id").toString(), saved,platform));
         }
         return result;
     }
@@ -136,12 +191,12 @@ public class ScenePublicationDependencyService {
     public void save(String publication, long tenant, List<Pin> pins) {
         if (pins.isEmpty()) return;
         jdbc.batchUpdate("INSERT INTO wx_3d_scene_publication_resource(id,publication_id,tenant_id,resource_key,resource_id,resource_revision,"
-                + "content_hash,manifest_sha256,operation_id,resource_scope,resource_tenant_id,snapshot_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                + "content_hash,manifest_sha256,operation_id,resource_scope,resource_tenant_id,snapshot_json,platform) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 pins, 256, (statement, pin) -> {
                     statement.setLong(1, IdWorker.getId()); statement.setString(2, publication); statement.setLong(3, tenant);
                     statement.setString(4, pin.key()); statement.setLong(5, pin.resource()); statement.setLong(6, pin.revision());
                     statement.setString(7, pin.hash()); statement.setString(8, pin.manifestHash()); statement.setString(9, pin.operation());
-                    statement.setString(10, pin.scope()); statement.setString(11, pin.owner()); statement.setString(12, pin.snapshot());
+                    statement.setString(10, pin.scope()); statement.setString(11, pin.owner()); statement.setString(12, pin.snapshot()); statement.setString(13,pin.platform());
                 });
     }
 

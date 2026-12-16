@@ -56,6 +56,10 @@ public class ArtResourceTransactionService {
         String sharedPath = declaresSharedPackage ? text(body,"sharedPackagePath",512) : null;
         String prefix=tx(()->{
             var op=operation(operation,actor,true);live(op);
+            // 已知资源类型时在签发上传目标前阻断超限文件，避免浪费上传带宽。
+            if (sorted.values().stream().anyMatch(file -> file.path("size").asLong()>ArtResourceManifestVerifier.MAX_SCENE_PACK_BYTES)
+                    && "LIGHTING".equals(jdbc.queryForObject("SELECT resource_type FROM wx_3d_resource WHERE id=?",String.class,op.get("resource_id"))))
+                throw ServiceException.of(INVALID_CLOSURE);
             if(!Set.of("CREATE","REPLACE").contains(op.get("operation_type"))||!Set.of("UPLOADING","FAILED").contains(op.get("status")))throw ServiceException.of(INVALID_OPERATION_STATE);
             ObjectNode state=state(op);
             if (state.has("sharedPackageId")) {
@@ -108,7 +112,12 @@ public class ArtResourceTransactionService {
                  }
                 ArtResourceManifestVerifier.requirePath(text(body,"manifestPath"));
                 if(!ArtResourceManifestVerifier.digest(text(body,"manifestSha256"))||!ArtResourceManifestVerifier.digest(text(body,"contentHash")))bad();
-                if(!"unity.assetbundle.v1".equals(text(body,"contentFormat"))||!"WebGL".equals(text(body,"platform"))||text(body,"appCompatibility").length()>128)bad();
+                // 双端仅向独立光照格式开放，必须是运营资源维护者本人创建的全局操作。
+                if (ArtResourceManifestVerifier.LIGHTING.equals(text(body,"contentFormat"))) {
+                    access.maintain(actor,"GLOBAL_SYSTEM","0");
+                    if (!"GLOBAL_SYSTEM".equals(op.get("resource_scope")) || !ArtResourceManifestVerifier.PLATFORMS.contains(text(body,"platform"))) bad();
+                } else if (!"unity.assetbundle.v1".equals(text(body,"contentFormat")) || !"WebGL".equals(text(body,"platform"))) bad();
+                if (text(body,"appCompatibility").length()>128) bad();
                 if(!state.has("filePlan"))throw ServiceException.of(INVALID_OPERATION_STATE);
             }else exact(body,Set.of());
             if(state.has("commit")&&!state.get("commit").equals(body))throw ServiceException.of(IDEMPOTENCY_CONFLICT);
@@ -145,6 +154,8 @@ public class ArtResourceTransactionService {
         String stage=staging(op),path=request.get("manifestPath").asText();
         byte[] bytes=store.readManifest(stage,path);
         var checked=verifier.verify(bytes,op.get("resource_id").toString(),request.get("manifestSha256").asText(),path);
+        if (!checked.format().equals(text(request,"contentFormat")) || !checked.platform().equals(text(request,"platform")))
+            throw ServiceException.of(CHECKSUM_MISMATCH);
         if(!checked.contentHash().equals(request.get("contentHash").asText())||!checked.compatibility().equals(request.get("appCompatibility").asText()))throw ServiceException.of(CHECKSUM_MISMATCH);
         Map<String,ArtResourceManifestVerifier.FileSpec> expected=new TreeMap<>();checked.files().forEach(file->expected.put(file.path(),file));
         expected.put(path,new ArtResourceManifestVerifier.FileSpec(path,bytes.length,checked.manifestSha256()));
@@ -178,7 +189,7 @@ public class ArtResourceTransactionService {
         // 检查冻结后的JSON关联，不能依赖可能仍可写入的暂存清单。
         if (state.has("unityProjectKey")) closure.verify(frozen, checked, state, shared);
         else closure.verify(frozen, checked);
-        Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format","unity.assetbundle.v1");pointer.put("platform","WebGL");pointer.put("app_compatibility",checked.compatibility());pointer.put("shared_package_id",shared==null?null:shared.id());pointer.put("shared_package_path",sharedPath);pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
+        Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format",checked.format());pointer.put("platform",checked.platform());pointer.put("app_compatibility",checked.compatibility());pointer.put("shared_package_id",shared==null?null:shared.id());pointer.put("shared_package_path",sharedPath);pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
     }
     private Map<String,Object> restore(Map<String,Object> op,ObjectNode state,ArtResourceAccess.Actor actor){
         var rows=jdbc.queryForList("SELECT before_snapshot,after_snapshot,operation_type FROM wx_3d_resource_operation WHERE id=? AND resource_id=? AND status='COMMITTED' AND "+VISIBLE,text(state,"snapshotOperationId"),op.get("resource_id"),Long.toString(actor.tenant()));
@@ -246,6 +257,9 @@ public class ArtResourceTransactionService {
         if(type.equals("DELETE")){
             // 与发布共用资源行锁，并使用当前锁定读，避免旧事务快照漏看刚提交的引用。
             if(!jdbc.queryForList("SELECT id FROM wx_3d_scene_publication_resource WHERE resource_id=? LIMIT 1 FOR UPDATE",resource.get("id")).isEmpty())
+                throw ServiceException.of(RESOURCE_REFERENCED);
+            // 版本和派生场景均需长期保留历史资源，删除与引用写入持有相同资源行锁。
+            if (!jdbc.queryForList("SELECT 1 FROM wx_3d_scene_revision_resource WHERE resource_id=? LIMIT 1 FOR UPDATE",resource.get("id")).isEmpty())
                 throw ServiceException.of(RESOURCE_REFERENCED);
             if ("MODEL".equals(resource.get("resource_type")) && ArtResourceBindingManifest.isSharedFormat(resource.get("content_format")) &&
                     isPinnedBakedModel(resource.get("id"))) throw ServiceException.of(RESOURCE_REFERENCED);

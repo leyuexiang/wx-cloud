@@ -27,6 +27,15 @@ class ScenePublicationTicketServiceTest {
     private ArtResourceAccess access;
     private SceneTenantGrantService grants;
 
+    @Test void webOnlyAdditionBlocksDesktopTicketUntilItsOwnBindingExists() {
+        jdbc.execute("CREATE TABLE wx_3d_scene_publication_resource(publication_id VARCHAR(40),tenant_id BIGINT,resource_key VARCHAR(100),platform VARCHAR(32))");
+        jdbc.update("INSERT INTO wx_3d_scene_publication_resource VALUES('PUB-1',2,'model/a','StandaloneWindows64'),('PUB-1',2,'model/a','WebGL'),('PUB-1',2,'123','WebGL')");
+        assertEquals(409,assertThrows(ServiceException.class,()->service.issue("PUB-1",300,"StandaloneWindows64")).getCode());
+        assertNotNull(service.issue("PUB-1",300,"WebGL").get("ticketId"));
+        jdbc.update("INSERT INTO wx_3d_scene_publication_resource VALUES('PUB-1',2,'123','StandaloneWindows64')");
+        assertNotNull(service.issue("PUB-1",300,"StandaloneWindows64").get("ticketId"));
+    }
+
     @BeforeEach void setup() throws Exception {
         var data = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
         jdbc = new JdbcTemplate(data);
@@ -36,6 +45,8 @@ class ScenePublicationTicketServiceTest {
                 .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "");
         for (String sql : publicationSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
         for (String sql : ticketSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
+        // 旧票据与历史资源均按网页平台回填。
+        jdbc.execute("ALTER TABLE wx_3d_scene_publication_ticket ADD COLUMN platform VARCHAR(32) DEFAULT 'WebGL' NOT NULL");
         jdbc.execute(Files.readString(Path.of("../deploy/test148/migrations/scene02/001-scene-grant.up.sql"))
                 .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
         jdbc.execute(Files.readString(Path.of("../deploy/test148/migrations/scene02/002-ticket-grant.up.sql")));

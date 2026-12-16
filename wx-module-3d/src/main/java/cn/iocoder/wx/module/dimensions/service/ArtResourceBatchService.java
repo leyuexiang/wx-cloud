@@ -27,6 +27,7 @@ import static cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.*;
 @Service
 public class ArtResourceBatchService {
     public static final int MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+    @Resource private LightingProfiles lightingProfiles=new LightingProfiles();
     @Resource private JdbcTemplate jdbc;
     @Resource private PlatformTransactionManager transactions;
     @Resource private ArtResourceAccess access;
@@ -171,8 +172,8 @@ public class ArtResourceBatchService {
                         .put("packId", source.get("pack_id").toString()).put("assetName", source.get("asset_name").toString()).put("resourceName", source.get("model_name").toString())
                         .put("category", source.get("category").toString()).put("deleted", !"0".equals(source.get("resource_deleted")) || !"0".equals(source.get("directory_deleted")));
                 // 同一行读取资源修订、摘要和平台，制作端无需为每个模型单独调用当前资源接口。
-                if (bakedSceneEnabled) item.put("platform", Objects.toString(source.get("platform"), ""));
-                if (bakedSceneEnabled && "MODEL".equals(source.get("resource_type"))) {
+                item.put("platform", Objects.toString(source.get("platform"), ""));
+                if ("MODEL".equals(source.get("resource_type"))) {
                     item.put("contentFormat", Objects.toString(source.get("content_format"), ""))
                             .put("contentHash", Objects.toString(source.get("content_hash"), ""))
                             .put("manifestSha256", Objects.toString(source.get("manifest_sha256"), ""))
@@ -573,6 +574,11 @@ public class ArtResourceBatchService {
                 .put("maximumRequestBytes", MAX_REQUEST_BYTES).put("maximumBindings", 4096).put("maximumGroups", 256)
                 .put("maximumRuntimeFileBytes", ArtResourceBindingManifest.MAX_RUNTIME_FILE_BYTES);
         var formats = value.putArray("contentFormats").add(ArtResourceBindingManifest.FORMAT);
+        // 模型批次和光照单资源共同组成工作台发布能力，旧整景仍由原开关独立管理。
+        if (enabled) {
+            formats.add(ArtResourceManifestVerifier.LIGHTING);
+            value.putObject("lighting").set("supportedProfiles",JSON.valueToTree(lightingProfiles.advertised()));
+        }
         if (enabled && bakedSceneEnabled) formats.add(ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT);
         return value;
     }
@@ -612,6 +618,9 @@ public class ArtResourceBatchService {
             String value = raw instanceof Clob clob ? clob.getSubString(1, Math.toIntExact(clob.length())) : raw.toString();
             return parse(value.getBytes(StandardCharsets.UTF_8), maximum);
         } catch (ServiceException error) { throw error; } catch (Exception error) { throw ServiceException.of(INVALID_CLOSURE); }
+    }
+    static ObjectNode parseStoredRequest(byte[] bytes) {
+        return parse(bytes, MAX_REQUEST_BYTES);
     }
     private static ObjectNode parse(byte[] bytes, int maximum) {
         if (bytes == null || bytes.length == 0 || bytes.length > maximum) throw ServiceException.of(INVALID_CLOSURE);

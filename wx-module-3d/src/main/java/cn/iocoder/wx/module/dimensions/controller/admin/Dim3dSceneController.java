@@ -26,6 +26,19 @@ public class Dim3dSceneController {
     @Resource private ScenePublicationService publicationService;
     @Resource private ScenePublicationTicketService publicationTicketService;
     @Resource private SceneTenantGrantService grants;
+    @Resource private cn.iocoder.wx.module.dimensions.service.ScenePublicationFileService files;
+
+    /** 草稿签发只接受登录请求。可信租户和可读场景由服务层重新确认。 */
+    @PostMapping("/draft/resources") @PreAuthorize("isAuthenticated()")
+    public CommonResult<Map<String,Object>> draftResources(@RequestBody JsonNode body) {
+        return CommonResult.success(files.draftResources(body));
+    }
+
+    @PostMapping("/draft/file") @PreAuthorize("isAuthenticated()")
+    @ApiAccessLog(enable=false)
+    public CommonResult<Map<String,String>> draftFile(@RequestBody JsonNode body) {
+        return CommonResult.success(files.draftFile(body));
+    }
 
     /** 授权关系只由平台管理员维护，服务层复核来源和可信租户身份。 */
     public record SceneGrantForm(String sceneId, String grantTenantId) { }
@@ -137,10 +150,11 @@ public class Dim3dSceneController {
     @ApiAccessLog(requestEnable = false, responseEnable = false)
     public CommonResult<Map<String, Object>> issuePublicationTicket(@PathVariable String publicationId,
                                                                       @RequestParam(defaultValue = "" + ScenePublicationTicketService.DEFAULT_SECONDS) int expiresInSeconds,
+                                                                      @RequestParam(defaultValue="WebGL") String platform,
                                                                       HttpServletResponse response) {
         // 明文票据只交付当前页面内存，禁止共享缓存和访问日志记录响应。
         response.setHeader("Cache-Control", "no-store");
-        return CommonResult.success(publicationTicketService.issue(publicationId, expiresInSeconds));
+        return CommonResult.success(publicationTicketService.issue(publicationId, expiresInSeconds,platform));
     }
 
     @DeleteMapping("/publication/ticket/{ticketId}") @PreAuthorize("@ss.hasAnyRoles('super_admin','tenant_admin')")

@@ -6,6 +6,8 @@ import cn.iocoder.wx.module.system.api.dict.DictDataApi;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.*;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -14,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import static cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.INVALID_CLOSURE;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -52,6 +55,8 @@ class ArtResourceBatchServiceTest {
         db.execute("CREATE TABLE wx_3d_model(id BIGINT PRIMARY KEY,resource_id BIGINT,model_file_id BIGINT,model_name VARCHAR(50),category VARCHAR(32),resource_belong VARCHAR(16),is_paid VARCHAR(16),status VARCHAR(16),tenant_id VARCHAR(20),data_user_id BIGINT,create_by BIGINT,update_by BIGINT,del_flag CHAR DEFAULT '0')");
         for (String table : List.of("wx_3d_icon", "wx_3d_template")) db.execute("CREATE TABLE " + table + "(id BIGINT PRIMARY KEY,resource_id BIGINT,tenant_id VARCHAR(20),status VARCHAR(16),del_flag CHAR DEFAULT '0')");
         db.execute("CREATE TABLE wx_3d_scene_publication_resource(id BIGINT PRIMARY KEY,resource_id BIGINT)");
+        // 删除保护需同时查询模板/草稿引用和旧发布引用。
+        db.execute("CREATE TABLE wx_3d_scene_revision_resource(resource_id BIGINT NOT NULL)");
         String ddl = Files.readString(ArtContractFixtures.repositoryFile("deploy/test148/migrations/base-art01/001-base-art-publish.up.sql"));
         // H2 默认字符串区分大小写；只移除 MySQL 引擎和显式字符集语法，约束及 SQL 仍实际执行。
         ddl = ddl.replaceAll("(?m)^--.*$", "").replace(" CHARACTER SET ascii COLLATE ascii_bin", "")
@@ -129,6 +134,63 @@ class ArtResourceBatchServiceTest {
         assertEquals(3, db.queryForObject("SELECT COUNT(*) FROM wx_3d_resource WHERE content_state='READY' AND current_revision=1", Integer.class));
         assertEquals(6, store.objects.keySet().stream().filter(key -> key.contains("/objects/")).count());
     }
+
+    /** 用合法夹具验证批量准备入口的文件大小声明，物理包字节校验由上传提交及真实产物验收覆盖。 */
+    @ParameterizedTest
+    @CsvSource({"StandaloneWindows64, 67108864, true", "StandaloneWindows64, 67108865, false",
+            "WebGL, 67108864, true", "WebGL, 67108865, false"})
+    void prepareChecksSelectedRuntimeFileSizeOnEachPlatform(String platform, long size, boolean accepted) throws Exception {
+        String runtimePath = "models/together.ab";
+        var artifact = (ObjectNode) request.path("artifactSet");
+        var declarations = new HashMap<String, ObjectNode>();
+        artifact.path("files").forEach(file -> declarations.put(file.path("path").asText(), (ObjectNode) file));
+        artifact.put("platform", platform);
+        declarations.get(runtimePath).put("size", Long.toString(size));
+
+        String packPath = artifact.path("packManifestPath").asText();
+        var packs = (ObjectNode) json.readTree(files.get(packPath));
+        packs.put("platform", platform);
+        for (var item : packs.path("packs")) {
+            var pack = (ObjectNode) item;
+            pack.put("platform", platform);
+            if (runtimePath.equals(pack.path("file").asText())) pack.put("size", size);
+        }
+        String catalogPath = artifact.path("catalogPath").asText();
+        var catalog = ((ObjectNode) json.readTree(files.get(catalogPath))).put("platform", platform);
+        String releasePath = artifact.path("releaseManifestPath").asText();
+        var release = ((ObjectNode) json.readTree(files.get(releasePath))).put("platform", platform);
+
+        // 平台和大小变更会影响相关清单摘要。全部重算，保证失败来自大小校验。
+        byte[] catalogBytes = json.writeValueAsBytes(catalog);
+        byte[] packBytes = json.writeValueAsBytes(packs);
+        release.put("catalogSize", catalogBytes.length).put("catalogSha256", "sha256:" + ArtResourceManifestVerifier.sha256(catalogBytes));
+        release.put("packManifestSize", packBytes.length).put("packManifestSha256", "sha256:" + ArtResourceManifestVerifier.sha256(packBytes));
+        var metadataBytes = Map.of(catalogPath, catalogBytes, packPath, packBytes, releasePath, json.writeValueAsBytes(release));
+        var metadata = request.putArray("metadata");
+        metadataBytes.forEach((path, bytes) -> {
+            declarations.get(path).put("size", Integer.toString(bytes.length)).put("sha256", ArtResourceManifestVerifier.sha256(bytes));
+            metadata.addObject().put("path", path).put("base64", Base64.getEncoder().encodeToString(bytes));
+        });
+        var verifier = new ArtResourceArtifactSetVerifier();
+        String artifactHash = verifier.canonicalHash(artifact);
+        artifact.put("contentHash", artifactHash);
+        var plan = ((ObjectNode) request.path("plan")).put("artifactHash", artifactHash);
+        sign(plan);
+
+        if (accepted) {
+            var prepared = prepare();
+            assertEquals("PREPARED", prepared.path("receipt").path("status").asText());
+            assertTrue(Arrays.asList(json.convertValue(prepared.path("missingFiles"), String[].class)).contains(runtimePath));
+        } else {
+            // 桌面候选可在制作归档中超过上限，只有进入发布准备才触发运行时限制。
+            if ("StandaloneWindows64".equals(platform)) {
+                assertDoesNotThrow(() -> verifier.verify(json.writeValueAsBytes(artifact), (path, max) -> metadataBytes.get(path)));
+            }
+            assertEquals(INVALID_CLOSURE.getCode(), assertThrows(ServiceException.class, this::prepare).getCode());
+            assertEquals(0, count("wx_3d_art_operation"));
+        }
+    }
+
     @Test void replayAndRestartKeepReservedIdsAndOriginalCommittedReceipt() throws Exception {
         var first = prepare(); assertEquals(ids((ObjectNode) first.path("receipt")), ids((ObjectNode) prepare().path("receipt")));
         upload(first); var committed = commit(group); int objects = store.objects.size();

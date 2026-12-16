@@ -59,6 +59,12 @@ class Dim3dSceneServiceTest {
         String versionSchema = Files.readString(Path.of("../deploy/test148/migrations/tpl01/003-template-version.up.sql"))
                 .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "");
         for (String sql : versionSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
+        // 与部署迁移共用实例化凭证表，避免测试遗漏并发唯一键。
+        jdbc.execute(Files.readString(Path.of("../deploy/test148/migrations/light01/001-template-instance.up.sql"))
+                .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", ""));
+        String lighting = Files.readString(Path.of("../deploy/test148/migrations/light01/002-source.up.sql"))
+                .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "").replace(" COLLATE utf8mb4_bin", "");
+        for (String sql : lighting.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
         String shareSchema = Files.readString(Path.of("../deploy/test148/migrations/tpl01/004-template-share.up.sql"))
                 .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "");
         for (String sql : shareSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
@@ -438,6 +444,19 @@ class Dim3dSceneServiceTest {
         assertThrows(ServiceException.class, () -> service.saveAsTemplateFromSnapshot(body));
     }
 
+    @Test void orphanedPlacementRejectedInNormalSaveAndSnapshot() throws Exception {
+        String id=create();
+        var body=saveBody(id,service.lock(id,"placement").get("lockToken").toString());
+        var three=(ObjectNode)json.readTree(body.path("threeDJson").asText());
+        three.putArray("objects").addObject().put("instanceId","model-1").put("placementKey","orphan");
+        body.put("threeDJson",three.toString());
+        assertTrue(assertThrows(ServiceException.class,()->service.save(body)).getMessage().contains("摆放键"));
+        body.put("sourceSceneId",id).put("sourceRevisionNo",1).put("name","三维模板")
+                .put("templateType","dim3d_template_industry").put("category","测试").put("saveScope","threeD");
+        assertThrows(ServiceException.class,()->service.saveAsTemplateFromSnapshot(body));
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_scene_template",Integer.class));
+    }
+
     @Test void threeDSnapshotRejectsWrongCategoryCoverAndExcludedDependency() {
         String sourceId = create();
         ObjectNode body = saveBody(sourceId, "unused");
@@ -557,6 +576,71 @@ class Dim3dSceneServiceTest {
         assertEquals(0, service.templatePage(null, null, null, null, 1, 10).getTotal());
         assertEquals(4, jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_scene_template_audit", Integer.class));
         assertEquals(sourceId, service.info(sourceId).get("sceneId"));
+    }
+
+    /** 模板目录的编辑版本和发布版本可分别指向不同修订，管理详情与编辑器应用应各自读取对应的四包。 */
+    @Test void templateDetailsReadTheRevisionSelectedByTheirVersionPointer() {
+        String sourceId = create();
+        var body = saveBody(sourceId, "unused").put("sourceSceneId", sourceId).put("sourceRevisionNo", 1)
+                .put("requestId", "template-details-version").put("templateName", "多版本模板")
+                .put("templateType", "INDUSTRY").put("category", "测试").put("saveScope", "all");
+        var created = service.saveAsTemplateFromSnapshot(body);
+        String templateId = created.get("templateId").toString();
+        long templateSceneId = Long.parseLong(created.get("templateSceneId").toString());
+        // 现有接口只创建首版，直接准备后续修订和版本，使版本号与场景修订号不同。
+        jdbc.update("""
+                INSERT INTO wx_3d_scene_revision(id,tenant_id,scene_id,revision_no,schema_version,scene_json,
+                    three_d_json,two_d_json,dependencies_json,request_id,request_hash,create_by)
+                SELECT 100,tenant_id,scene_id,4,schema_version,?,three_d_json,two_d_json,dependencies_json,
+                    'template-revision-4',request_hash,create_by
+                FROM wx_3d_scene_revision WHERE tenant_id=2 AND scene_id=? AND revision_no=1
+                """, "{\"name\":\"编辑版\"}", templateSceneId);
+        jdbc.update("""
+                INSERT INTO wx_3d_scene_template_version(id,tenant_id,template_id,template_scene_id,version_no,
+                    revision_no,content_hash,status,create_by)
+                SELECT 101,tenant_id,template_id,template_scene_id,2,4,content_hash,'DRAFT',create_by
+                FROM wx_3d_scene_template_version WHERE tenant_id=2 AND template_id=? AND version_no=1
+                """, Long.parseLong(templateId));
+        jdbc.update("UPDATE wx_3d_scene_template SET current_version_no=2 WHERE id=?", Long.parseLong(templateId));
+
+        var current = (Map<?, ?>) service.templateInfo(templateId).get("currentRevision");
+        assertEquals(4, current.get("revisionNo"));
+        assertEquals("{\"name\":\"编辑版\"}", current.get("sceneJson"));
+        // 管理可选历史版本，消费端不得通过显式版本越过已发布指针。
+        assertEquals(1,((Map<?,?>)service.templateInfo(templateId,true,1).get("currentRevision")).get("revisionNo"));
+        assertEquals(409,assertThrows(ServiceException.class,()->service.templateApplication(templateId,2)).getCode());
+        assertEquals(1, ((Map<?, ?>) service.templateApplication(templateId).get("publishedRevision")).get("revisionNo"));
+    }
+
+    /** 历史迁移只回填了发布指针，旧快照没有版本行时仍可在管理详情读取原来的首版。 */
+    @Test void templateManagementReadsLegacyFirstRevisionWithoutVersionRows() {
+        String sourceId = create();
+        var body = saveBody(sourceId, "unused").put("sourceSceneId", sourceId).put("sourceRevisionNo", 1)
+                .put("requestId", "template-legacy-version").put("templateName", "历史首版模板")
+                .put("templateType", "INDUSTRY").put("category", "测试").put("saveScope", "all");
+        String templateId = service.saveAsTemplateFromSnapshot(body).get("templateId").toString();
+        jdbc.update("DELETE FROM wx_3d_scene_template_version WHERE tenant_id=2 AND template_id=?", Long.parseLong(templateId));
+
+        var current = (Map<?, ?>) service.templateInfo(templateId).get("currentRevision");
+        assertEquals(1, current.get("revisionNo"));
+        assertEquals(404, assertThrows(ServiceException.class, () -> service.templateApplication(templateId)).getCode());
+    }
+
+    /** 现代记录的指针或正文损坏时拒绝返回无关首版，读取基础信息仍不依赖四包。 */
+    @Test void templateManagementRejectsMissingVersionOrRevision() {
+        String sourceId = create();
+        var body = saveBody(sourceId, "unused").put("sourceSceneId", sourceId).put("sourceRevisionNo", 1)
+                .put("requestId", "template-broken-version").put("templateName", "版本完整性模板")
+                .put("templateType", "INDUSTRY").put("category", "测试").put("saveScope", "all");
+        String templateId = service.saveAsTemplateFromSnapshot(body).get("templateId").toString();
+        long directoryId = Long.parseLong(templateId);
+        // 保留其他版本，但让当前首版指针失效，避免把现代记录误判为无版本历史数据。
+        jdbc.update("UPDATE wx_3d_scene_template_version SET version_no=2 WHERE tenant_id=2 AND template_id=?", directoryId);
+        assertEquals(500, assertThrows(ServiceException.class, () -> service.templateInfo(templateId)).getCode());
+
+        jdbc.update("UPDATE wx_3d_scene_template_version SET version_no=1,revision_no=4 WHERE tenant_id=2 AND template_id=?", directoryId);
+        assertEquals(500, assertThrows(ServiceException.class, () -> service.templateInfo(templateId)).getCode());
+        assertFalse(service.templateInfo(templateId, false).containsKey("currentRevision"));
     }
 
     /** 租户从专用路由读取运营发布四包，普通详情与下线模板仍按原边界拒绝。 */
@@ -758,9 +842,106 @@ class Dim3dSceneServiceTest {
         assertEquals(newPublicId, parameter.get(3).asText());
         assertEquals(child, savedScene.path("sceneActions").get(0).path("config").path("actionTargetUuid").asText());
         assertEquals(instance.get("sceneId").toString(), savedThreeD.path("streaming").path("chunks").get(0).path("sceneId").asText());
-        assertEquals(instance.get("sceneId"), service.createFromTemplate(instanceBody).get("sceneId"));
+        // 首次创建后的回执独立于目录升级。重试不得读取已改变的模板版本或丢失修订编号。
+        jdbc.update("UPDATE wx_3d_scene_template SET published_version_no=2 WHERE id=?", template.get("templateId"));
+        assertEquals(instance, service.createFromTemplate(instanceBody));
+        assertEquals(409, assertThrows(ServiceException.class,
+                () -> service.createFromTemplate(instanceBody.deepCopy().put("name", "变更实例"))).getCode());
         assertEquals(2L, service.page(null, null, null, null, null, null, 1, 10, null, null).getTotal());
         assertEquals("TEMPLATE", service.info(template.get("templateSceneId").toString()).get("sceneKind"));
+    }
+
+    /** 两个并发事务携带相同请求号，只落一个实例，两端都取到包含首版编号的相同回执。 */
+    @Test void simultaneousTemplateRequestsShareFirstReceipt() throws Exception {
+        String source=create();
+        var snapshot=saveBody(source,"unused").put("sourceSceneId",source).put("sourceRevisionNo",1)
+                .put("requestId","template-race").put("templateName","并发模板").put("templateType","INDUSTRY")
+                .put("category","测试").put("saveScope","all");
+        var template=service.saveAsTemplateFromSnapshot(snapshot);
+        String id=template.get("templateSceneId").toString();
+        var body=json.createObjectNode().put("templateSceneId",id).put("name","并发实例")
+                .put("requestId","instance-race").put("targetSceneType","local3d");
+        var pool=java.util.concurrent.Executors.newFixedThreadPool(2);
+        var gate=new java.util.concurrent.CyclicBarrier(2);
+        try {
+            java.util.concurrent.Callable<Map<String,Object>> create=()->{
+                gate.await(10,java.util.concurrent.TimeUnit.SECONDS);
+                return service.createFromTemplate(body);
+            };
+            var a=pool.submit(create); var b=pool.submit(create);
+            var receipt=a.get(20,java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(receipt,b.get(20,java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM wx_3d_template_instance",Integer.class));
+            // 恢复旧版请求摘要并下线模板，仍可凭本人原请求取回不可变回执。
+            String sourceHash=jdbc.queryForObject("SELECT request_hash FROM wx_3d_scene_revision WHERE scene_id=? AND revision_no=1",String.class,id);
+            String old=json.createArrayNode().add(id).add("并发实例").add("local3d").add("").add("").add(sourceHash).toString();
+            jdbc.update("UPDATE wx_3d_scene_revision SET request_id='TPL6:instance-race',request_hash=? WHERE id=?",
+                    ArtResourceManifestVerifier.sha256(old.getBytes(java.nio.charset.StandardCharsets.UTF_8)),receipt.get("revisionId"));
+            jdbc.update("DELETE FROM wx_3d_template_instance WHERE scene_id=?",receipt.get("sceneId"));
+            jdbc.update("UPDATE wx_3d_scene_template SET published_version_no=2,status='OFFLINE' WHERE template_scene_id=?",id);
+            assertEquals(receipt,service.createFromTemplate(body));
+            jdbc.update("UPDATE wx_3d_scene SET deleted=1 WHERE id=?",receipt.get("sceneId"));
+            assertEquals(404,assertThrows(ServiceException.class,()->service.createFromTemplate(body)).getCode());
+        } finally { pool.shutdownNow(); }
+    }
+
+    /** 同一锚点不因网页序列化顺序、整数小数写法不同而重复创建。实际变更仍应被拒绝。 */
+    @Test void geographicRetryUsesValuesInsteadOfJsonFieldOrder() {
+        String scene=create();
+        var anchor=json.createObjectNode().put("longitude",104.0668).put("latitude",30.5728).put("height",500.0);
+        var original=json.createArrayNode().add("123").add("地理").add("gis").add("").add("").add(1).add(anchor).add(90);
+        String hash=ArtResourceManifestVerifier.sha256(original.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        jdbc.update("INSERT INTO wx_3d_template_instance VALUES(2,2,'geo-retry',?,123,1,?,987)",hash,scene);
+        var body=json.createObjectNode().put("templateSceneId","123").put("name","地理").put("targetSceneType","gis")
+                .put("templateVersionNo",1).put("requestId","geo-retry").put("headingDegrees",90.0);
+        var input=body.putObject("geoAnchor").put("height",500).put("latitude",30.5728).put("longitude",104.0668);
+        assertEquals(scene,service.createFromTemplate(body).get("sceneId"));
+        assertEquals(409,assertThrows(ServiceException.class,()->service.createFromTemplate(body.deepCopy().put("headingDegrees",0))).getCode());
+        input.put("height",500.01);
+        assertEquals(409,assertThrows(ServiceException.class,()->service.createFromTemplate(body)).getCode());
+        input.put("height",500).put("extra",1);
+        assertEquals(400,assertThrows(ServiceException.class,()->service.createFromTemplate(body)).getCode());
+    }
+
+    /** 光照分类只从独立字典验证。未分类仍可编辑，普通快照不能改成美术来源。 */
+    @Test void lightingClassificationIsIndependentAndOptional() {
+        String scene=create();
+        var snapshot=saveBody(scene,"unused").put("sourceSceneId",scene).put("sourceRevisionNo",1)
+                .put("requestId","classify").put("templateName","目录").put("templateType","INDUSTRY")
+                .put("category","测试").put("saveScope","threeD");
+        String id=service.saveAsTemplateFromSnapshot(snapshot).get("templateId").toString();
+        var edit=json.createObjectNode().put("templateName","光照").put("templateType","dim3d_template_lighting");
+        assertEquals(400,assertThrows(ServiceException.class,()->service.editTemplate(id,edit)).getCode());
+        jdbc.update("UPDATE wx_3d_scene_template SET source_scene_id=NULL,source_type='ART_BAKED',source_key='classification',template_type='LIGHTING' WHERE id=?",id);
+        clearInvocations(dictionaries);
+        service.editTemplate(id,edit);
+        verifyNoInteractions(dictionaries);
+        assertEquals("",service.templateInfo(id,false).get("category"));
+        when(dictionaries.validateDictDataList("dim3d_template_lighting",List.of("测试"))).thenReturn(CommonResult.success(false));
+        edit.put("category","测试");
+        assertEquals(400,assertThrows(ServiceException.class,()->service.editTemplate(id,edit)).getCode());
+        verify(dictionaries).validateDictDataList("dim3d_template_lighting",List.of("测试"));
+        verifyNoMoreInteractions(dictionaries);
+        assertEquals("",service.templateInfo(id,false).get("category"));
+    }
+
+    /** 持久化的成功回执应在资源或目录变更后原样返回。不同用户或参数不能复用旧操作号。 */
+    @Test void committedLightingRequestReplaysOnlyForOriginalActorAndInput() {
+        String op=UUID.randomUUID().toString(),win=UUID.randomUUID().toString(),web=UUID.randomUUID().toString();
+        var request=json.createObjectNode().put("operationId",op).put("sourceKey","lighting/test").put("templateName","光照");
+        request.putObject("platformOperationIds").put("StandaloneWindows64",win).put("WebGL",web);
+        var fields=json.createArrayNode().add("lighting/test").add(win).add(web).add("光照").add("").add("");
+        for (String key:List.of("sceneJson","threeDJson","twoDJson","dependenciesJson")) {
+            request.put(key,"{}");fields.add("{}");
+        }
+        String hash=ArtResourceManifestVerifier.sha256(fields.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var receipt=json.createObjectNode().put("templateVersionNo",1).put("operationId",op).put("id","123");
+        jdbc.update("INSERT INTO wx_3d_lighting_operation(operation_id,tenant_id,operator_id,request_hash,desktop_operation,web_operation,receipt_json) VALUES(?,2,2,?,?,?,?)",
+                op,hash,win,web,receipt.toString());
+        assertEquals(receipt,json.valueToTree(service.commitLighting(request)));
+        assertEquals(409,assertThrows(ServiceException.class,()->service.commitLighting(request.deepCopy().put("sceneJson","{ }"))).getCode());
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(5,2));
+        assertEquals(409,assertThrows(ServiceException.class,()->service.commitLighting(request)).getCode());
     }
 
     @Test void templateInstantiationRequiresOnlineTemplateAndSameTenant() {

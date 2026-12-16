@@ -17,6 +17,9 @@ import java.util.*;
  */
 @Component
 public class ArtResourceManifestVerifier {
+    /** 新格式只接受独立光照包，旧模型和整景继续走原校验。 */
+    public static final String LIGHTING = "unity.lighting-manifest.v1";
+    static final Set<String> PLATFORMS = Set.of("StandaloneWindows64", "WebGL");
     public static final int MAX_FILES = 4096;
     public static final int MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
     public static final long MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024;
@@ -32,7 +35,12 @@ public class ArtResourceManifestVerifier {
     public record FileSpec(String path, long size, String sha256) {}
     public record Verified(String resourceId, String manifestSha256, String contentHash,
                            String compatibility, String kind, Map<String, String> entry,
-                           List<FileSpec> files, long totalBytes) {}
+                           List<FileSpec> files, long totalBytes, String platform, String format) {
+        // 保留历史构造方式，旧资源只能按网页格式解析。
+        public Verified(String id,String sha,String hash,String app,String kind,Map<String,String> entry,List<FileSpec> files,long bytes) {
+            this(id,sha,hash,app,kind,entry,files,bytes,"WebGL","unity.assetbundle.v1");
+        }
+    }
 
     /** 服务端必须把目标资源ID与清单比对，避免把其它资源的包绑定到当前ID。 */
     public Verified verify(byte[] bytes, String expectedResourceId, String expectedManifestSha256) {
@@ -48,9 +56,10 @@ public class ArtResourceManifestVerifier {
             throw ServiceException.of(ArtResourceErrorCode.CHECKSUM_MISMATCH);
         JsonNode root = parse(bytes);
         fields(root, ROOT, Set.of());
+        String format = text(root,"contentFormat",32), platform = text(root,"platform",20);
+        boolean lighting = LIGHTING.equals(format);
         if (!"wx.art-resource.v1".equals(text(root, "schemaVersion", 32))
-                || !"unity.assetbundle.v1".equals(text(root, "contentFormat", 32))
-                || !"WebGL".equals(text(root, "platform", 20))) fail();
+                || !(lighting ? PLATFORMS.contains(platform) : "unity.assetbundle.v1".equals(format) && "WebGL".equals(platform))) fail();
         String resourceId = text(root, "resourceId", 19);
         if (!positiveId(resourceId) || !resourceId.equals(expectedResourceId)) fail();
         String compatibility = text(root, "appCompatibility", 128);
@@ -58,7 +67,10 @@ public class ArtResourceManifestVerifier {
         String contentHash = text(root, "contentHash", 64);
         if (!digest(contentHash)) fail();
         JsonNode entryNode = root.get("entry");
-        fields(entryNode, ENTRY, Set.of("lightingManifestPath", "sceneNodesPath"));
+        if (lighting) {
+            fields(entryNode, Set.of("kind","assetName","packagePath","catalogPath","packManifestPath","lightingManifestPath"), Set.of());
+            if (!"LIGHTING".equals(entryNode.path("kind").asText())) fail();
+        } else fields(entryNode, ENTRY, Set.of("lightingManifestPath", "sceneNodesPath"));
         String kind = text(entryNode, "kind", 20);
         if (!KINDS.contains(kind)) fail();
         text(entryNode, "assetName", 150);
@@ -86,7 +98,7 @@ public class ArtResourceManifestVerifier {
             if (!sizeText.matches("[1-9][0-9]{0,9}")) fail();
             long size;
             try { size = Long.parseLong(sizeText); } catch (NumberFormatException ex) { fail(); return null; }
-            if (size > (scene ? MAX_SCENE_PACK_BYTES : MAX_FILE_BYTES)) fail();
+            if (size > (scene || lighting ? MAX_SCENE_PACK_BYTES : MAX_FILE_BYTES)) fail();
             total += size;
             if (total > MAX_CLOSURE_BYTES) fail();
             String hash = text(node, "sha256", 64);
@@ -105,7 +117,7 @@ public class ArtResourceManifestVerifier {
         if (!canonicalHash(root).equals(contentHash))
             throw ServiceException.of(ArtResourceErrorCode.CHECKSUM_MISMATCH);
         return new Verified(resourceId, manifestHash, contentHash, compatibility, kind,
-                Map.copyOf(entry), List.copyOf(files.values()), total);
+                Map.copyOf(entry), List.copyOf(files.values()), total, platform, format);
     }
 
     static boolean scenePath(String path) {
@@ -164,7 +176,7 @@ public class ArtResourceManifestVerifier {
         try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
         catch (Exception ex) { throw new IllegalStateException("运行环境缺少SHA-256", ex); }
     }
-    private static boolean positiveId(String text) {
+    static boolean positiveId(String text) {
         if (!text.matches("[1-9][0-9]{0,18}")) return false;
         try { return Long.parseLong(text) > 0; } catch (NumberFormatException ex) { return false; }
     }

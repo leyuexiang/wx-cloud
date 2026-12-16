@@ -55,6 +55,8 @@ class ScenePublicationServiceTest {
         String referenceSchema = Files.readString(Path.of("../deploy/test148/migrations/data09/004-publication-resource.up.sql"))
                 .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "").replace(" COLLATE utf8mb4_bin", "");
         for (String sql : referenceSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
+        // 旧票据与历史资源均按网页平台回填。
+        jdbc.execute("ALTER TABLE wx_3d_scene_publication_resource ADD COLUMN platform VARCHAR(32) DEFAULT 'WebGL' NOT NULL");
         jdbc.execute("CREATE TABLE wx_3d_resource(id BIGINT PRIMARY KEY,resource_scope VARCHAR(32),tenant_id VARCHAR(20),resource_type VARCHAR(20),current_revision BIGINT,del_flag CHAR,content_state VARCHAR(16))");
         jdbc.execute("CREATE TABLE wx_3d_resource_operation(id VARCHAR(36) PRIMARY KEY,resource_id BIGINT,committed_revision BIGINT,resource_scope VARCHAR(32),tenant_id VARCHAR(20),status VARCHAR(16),after_snapshot LONGTEXT)");
         jdbc.execute("CREATE TABLE wx_infra_file(id BIGINT PRIMARY KEY,config_id BIGINT,tenant_id BIGINT,visibility_scope VARCHAR(32),path VARCHAR(512),type VARCHAR(128),size INT,deleted INT DEFAULT 0)");
