@@ -1,5 +1,7 @@
 -- 在系统字典库的独立连接执行，暂停该类型维护，遇错即回滚并关闭连接。
-CREATE TEMPORARY TABLE light_category_seed (sort INT, label VARCHAR(64), code VARCHAR(64) PRIMARY KEY);
+-- 临时表排序规则与正式字典一致，回退时仍按正式列比较编码和标签。
+CREATE TEMPORARY TABLE light_category_seed (sort INT, label VARCHAR(64), code VARCHAR(64) PRIMARY KEY)
+    DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 INSERT INTO light_category_seed (sort, label, code) VALUES
     (10, '室外日景', 'OUTDOOR_DAY'),
     (20, '室外晨昏', 'OUTDOOR_TWILIGHT'),
