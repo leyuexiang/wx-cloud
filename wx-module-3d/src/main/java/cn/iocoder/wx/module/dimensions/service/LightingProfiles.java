@@ -41,10 +41,22 @@ final class LightingProfiles {
         if (!mode.equals(node.path("lightmapsMode").textValue())) throw invalid();
         return new Profile(mode,List.copyOf(keys));
     }
-    static Profile pair(JsonNode manifests) {
-        var profile=read(manifests.path("WebGL"));
-        if (manifests.size()!=2 || !profile.equals(read(manifests.path("StandaloneWindows64")))) throw invalid();
-        return profile;
+    /** 单平台仅开放普通场景的基础烘焙。双平台仍要求能力完全一致，拒绝未知平台。 */
+    static List<String> platforms(JsonNode collection) {
+        if (!collection.isObject() || collection.isEmpty()) throw invalid();
+        var selected=List.of("StandaloneWindows64","WebGL").stream().filter(collection::has).toList();
+        if (selected.size()!=collection.size()) throw invalid();
+        return selected;
+    }
+    Support declared(JsonNode manifests) {
+        var selected=platforms(manifests);
+        var profile=read(manifests.get(selected.get(0)));
+        if (selected.size()==1) {
+            if (!BASE.equals(profile)) throw invalid();
+            return new Support(profile.lightmapsMode(),profile.requiredCapabilities(),true,List.of());
+        }
+        if (!profile.equals(read(manifests.get(selected.get(1))))) throw invalid();
+        return support(profile);
     }
     static Profile sidecar(JsonNode node) {
         var version=node.path("schemaVersion");
@@ -72,7 +84,7 @@ final class LightingProfiles {
                 ninety?List.of(0,90):zero?List.of(0):List.of());
     }
     void require(JsonNode manifests,JsonNode heading) {
-        var supported=support(pair(manifests));
+        var supported=declared(manifests);
         if (!supported.local() || heading!=null && (!heading.isNumber()
                 || supported.geoHeadingDegrees().stream().noneMatch(n->n.doubleValue()==heading.asDouble()))) throw invalid();
     }
@@ -86,5 +98,5 @@ final class LightingProfiles {
         }
         return result;
     }
-    private static ServiceException invalid() { return new ServiceException(400,"光照能力、平台或地理朝向未通过双端验证"); }
+    private static ServiceException invalid() { return new ServiceException(400,"光照能力、平台或地理朝向未通过所选平台验证"); }
 }

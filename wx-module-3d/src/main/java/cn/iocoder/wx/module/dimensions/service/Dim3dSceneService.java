@@ -386,7 +386,7 @@ public class Dim3dSceneService {
         return current.size()==original.size();
     }
 
-    /** 两平台的光照上传与模型批次必须先提交。这里仅在同一事务内切换完整目录和版本指针。 */
+    /** 所选平台的光照上传与模型批次必须先提交。这里仅在同一事务内切换完整目录和版本指针。 */
     @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
     public Map<String,Object> commitLighting(JsonNode body) {
         var actor=access.actor();
@@ -396,8 +396,11 @@ public class Dim3dSceneService {
         ArtResourceManifestVerifier.requirePath(source);
         String name=text(body,"templateName",100), description=optional(body,"templateDesc",500), category=optional(body,"category",100);
         var operations=body.path("platformOperationIds");
-        String win=lightingOperation(operations,"StandaloneWindows64"), web=lightingOperation(operations,"WebGL");
-        if (operations.size()!=2 || win.equals(web) || win.equals(op) || web.equals(op)) throw bad("平台操作号不正确");
+        var platforms=LightingProfiles.platforms(operations);
+        // 旧表的两个操作列均为非空。未选端用空串表示缺席，不生成操作号，双端指纹顺序保持不变。
+        String win=operations.has("StandaloneWindows64")?lightingOperation(operations,"StandaloneWindows64"):"";
+        String web=operations.has("WebGL")?lightingOperation(operations,"WebGL"):"";
+        if (win.equals(web) || win.equals(op) || web.equals(op)) throw bad("平台操作号不正确");
         var fingerprint=json.createArrayNode().add(source).add(win).add(web).add(name).add(description).add(category);
         for (String key:PACKAGE_KEYS) fingerprint.add(text(body,key,4*1024*1024));
         String hash=digest(fingerprint.toString());
@@ -428,6 +431,8 @@ public class Dim3dSceneService {
         if (!ownerIds.equals(modelKeys.keySet())) throw bad("模型所有者不完整");
         logical.add(text(lighting,"lightingResourceKey",160));
         // 读取外部文件必须在资源行加锁之前。随后以同一操作号和摘要重新锁定版本。
+        if (!platforms.equals(LightingProfiles.platforms(lighting.path("platformManifests"))))
+            throw bad("光照上传操作与清单平台不一致");
         lightingProfiles.require(lighting.path("platformManifests"),null);
         var expectedModels=new LightingSourceVerifier(jdbc,lightingStore,lightingParser).verify(actor.user(),operations,lighting,placements,three);
         var tx=new org.springframework.transaction.support.TransactionTemplate(lightingTransactions);
@@ -467,7 +472,7 @@ public class Dim3dSceneService {
         String win=operations.path("StandaloneWindows64").asText(),web=operations.path("WebGL").asText();
         ObjectNode lighting=(ObjectNode)deps.get("lightingTemplate");
         var pins=lightingDependencies.lightingPins(deps,actor.tenant(),null);
-        if (pins.size()!=logical.size()*2) throw bad("两端依赖不完整");
+        if (pins.size()!=logical.size()*operations.size()) throw bad("所选平台依赖不完整");
         for (var pin:pins) {
             if (!logical.contains(pin.key()) || !"GLOBAL_SYSTEM".equals(pin.scope())) throw bad("资源范围错误");
             if (pin.key().equals(lighting.path("lightingResourceKey").asText())
@@ -1639,7 +1644,8 @@ public class Dim3dSceneService {
     }
 
     private void addProfile(Map<String,Object> row,JsonNode manifests) {
-        var profile=lightingProfiles.support(LightingProfiles.pair(manifests));
+        var profile=lightingProfiles.declared(manifests);
+        row.put("lightingPlatforms",LightingProfiles.platforms(manifests));
         row.put("lightingProfile",profile);
         row.put("lightingGisVerified",profile.geoHeadingDegrees().contains(0));
         row.put("lightingGeoHeadingDegrees",profile.geoHeadingDegrees());

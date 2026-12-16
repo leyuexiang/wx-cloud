@@ -15,15 +15,16 @@ record LightingSourceVerifier(JdbcTemplate jdbc, ArtResourceObjectStore store, A
     static final int MAX_PLACEMENTS=1000;
     static final int MAX_MODELS=255;
 
-    /** 同时核验两个平台的清单摘要、光照键和模型映射，避免交叉拼装两个独立场景。 */
+    /** 逐一核验所选平台的清单摘要、光照键和模型映射，避免交叉拼装两个独立场景。 */
     record ModelProof(Map<String,String> versions,Map<String,String> singleManifests) {}
 
     ModelProof verify(long operator,JsonNode operations,JsonNode lighting,Map<String,String> placements,JsonNode three) {
-        var rows=jdbc.queryForList("""
+        var operationIds=LightingProfiles.platforms(operations).stream().map(p->operations.get(p).asText()).toList();
+        var rows=new NamedParameterJdbcTemplate(jdbc).queryForList("""
                 SELECT id,after_snapshot FROM wx_3d_resource_operation
-                WHERE id IN (?,?) AND resource_scope='GLOBAL_SYSTEM' AND tenant_id='0' AND operator_id=? AND status='COMMITTED'
-                """,operations.path("WebGL").asText(),operations.path("StandaloneWindows64").asText(),operator);
-        if (rows.size()!=2) throw invalid();
+                WHERE id IN (:ids) AND resource_scope='GLOBAL_SYSTEM' AND tenant_id='0' AND operator_id=:operator AND status='COMMITTED'
+                """,Map.of("ids",operationIds,"operator",operator));
+        if (rows.size()!=operationIds.size()) throw invalid();
         Map<String,String> versions=new HashMap<>();
         String lightKey=lighting.path("lightingResourceKey").asText();
         if (!lightKey.matches("scene-lighting/[a-z0-9][a-z0-9._-]{0,127}")) throw invalid();
@@ -68,6 +69,7 @@ record LightingSourceVerifier(JdbcTemplate jdbc, ArtResourceObjectStore store, A
 
     /** 历史单资源仅有网页包。锁外读取冻结目录，锁内用相同操作和清单摘要复验。 */
     private Map<String,String> verifySingleSources(JsonNode lighting,Map<String,String> versions) {
+        if (!lighting.path("platformManifests").has("WebGL")) return Map.of();
         var entries=lighting.path("platformManifests").path("WebGL").path("resources");
         if (!entries.isArray() || entries.size()>256) throw invalid();
         Map<Long,JsonNode> models=new HashMap<>();

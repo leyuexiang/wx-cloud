@@ -179,14 +179,55 @@ class ScenePublicationServiceTest {
         assertEquals("{\"resources\":[]}", snapshot.get("dependencySnapshot"));
     }
 
+    /** 实际查询已提交快照，验证单端锁定两项，双端锁定四项，不能用另一端编号冒充。 */
+    @Test void lightingRevisionFollowsExactlyDeclaredPlatforms() throws Exception {
+        var json=new ObjectMapper();
+        var resolver=new ScenePublicationDependencyService();
+        ReflectionTestUtils.setField(resolver,"jdbc",jdbc);
+        ReflectionTestUtils.setField(resolver,"parser",new ArtResourceManifestVerifier());
+        var root=json.createObjectNode();
+        var model=root.putArray("resources").addObject().put("resourceKey","model/29").put("kind","unity-model");
+        var manifests=root.putObject("lightingTemplate").put("lightingResourceKey","scene-lighting/park").putObject("platformManifests");
+        var both=json.createObjectNode();
+        for (String platform:java.util.List.of("StandaloneWindows64","WebGL")) {
+            long id=platform.equals("WebGL")?101:201;
+            model.put("assetId",Long.toString(id));
+            manifests.removeAll();
+            var manifest=manifests.putObject(platform).put("lightmapsMode","NonDirectional");
+            manifest.putArray("requiredCapabilities").add("baked-color");
+            var entries=manifest.putArray("resources");
+            for (String key:java.util.List.of("model/29","scene-lighting/park")) {
+                boolean light=key.startsWith("scene-lighting/");
+                resource(id,"0",platform,light);
+                entries.addObject().put("resourceKey",key).put("assetId",Long.toString(id++)).put("revision","1")
+                        .put("contentHash","a".repeat(64)).put("manifestSha256","b".repeat(64));
+            }
+            var pins=resolver.lightingPins(root,2,null);
+            assertEquals(2,pins.size());
+            assertTrue(pins.stream().allMatch(pin->pin.platform().equals(platform)));
+            both.set(platform,manifest);
+        }
+        manifests.setAll(both);
+        assertEquals(4,resolver.lightingPins(root,2,null).size());
+        model.put("assetId","201");
+        assertThrows(ServiceException.class,()->resolver.lightingPins(root,2,null));
+        manifests.remove("WebGL");
+        ((com.fasterxml.jackson.databind.node.ArrayNode)manifests.path("StandaloneWindows64").path("resources")).remove(0);
+        assertThrows(ServiceException.class,()->resolver.lightingPins(root,2,null));
+    }
+
     private void resource(long id, String owner) throws Exception {
+        resource(id,owner,"WebGL",false);
+    }
+
+    private void resource(long id, String owner,String platform,boolean light) throws Exception {
         String scope = "0".equals(owner) ? "GLOBAL_SYSTEM" : "TENANT_SHARED";
-        jdbc.update("INSERT INTO wx_3d_resource VALUES(?,?,?,'MODEL',1,'0','READY')", id, scope, owner);
+        jdbc.update("INSERT INTO wx_3d_resource VALUES(?,?,?,?,1,'0','READY')", id, scope, owner,light?"LIGHTING":"MODEL");
         var snapshot = new ObjectMapper().createObjectNode();
         snapshot.putObject("resource").put("id", Long.toString(id)).put("current_revision", "1")
                 .put("content_hash", "a".repeat(64)).put("manifest_sha256", "b".repeat(64))
-                .put("content_state", "READY").put("del_flag", "0").put("content_format", "unity.assetbundle.v1")
-                .put("platform", "WebGL").put("app_compatibility", "test").put("storage_prefix", "resources/frozen/").put("manifest_path", "manifest.json");
+                .put("content_state", "READY").put("del_flag", "0").put("content_format", light?ArtResourceManifestVerifier.LIGHTING:"unity.assetbundle.v1")
+                .put("platform", platform).put("app_compatibility", "test").put("storage_prefix", "resources/frozen/").put("manifest_path", "manifest.json");
         jdbc.update("INSERT INTO wx_3d_resource_operation VALUES(?,?,1,?,?,'COMMITTED',?)", "op-" + id, id, scope, owner, snapshot.toString());
     }
 

@@ -27,8 +27,17 @@ class ScenePublicationTicketServiceTest {
     private ArtResourceAccess access;
     private SceneTenantGrantService grants;
 
+    @Test void singlePlatformTicketsCannotCrossPlatforms() {
+        for (String platform:java.util.List.of("WebGL","StandaloneWindows64")) {
+            jdbc.update("DELETE FROM wx_3d_scene_publication_resource");
+            jdbc.update("INSERT INTO wx_3d_scene_publication_resource VALUES('PUB-1',2,'scene-lighting/room',?)",platform);
+            assertNotNull(service.issue("PUB-1",300,platform).get("ticketId"));
+            String other=platform.equals("WebGL")?"StandaloneWindows64":"WebGL";
+            assertEquals(409,assertThrows(ServiceException.class,()->service.issue("PUB-1",300,other)).getCode());
+        }
+    }
+
     @Test void webOnlyAdditionBlocksDesktopTicketUntilItsOwnBindingExists() {
-        jdbc.execute("CREATE TABLE wx_3d_scene_publication_resource(publication_id VARCHAR(40),tenant_id BIGINT,resource_key VARCHAR(100),platform VARCHAR(32))");
         jdbc.update("INSERT INTO wx_3d_scene_publication_resource VALUES('PUB-1',2,'model/a','StandaloneWindows64'),('PUB-1',2,'model/a','WebGL'),('PUB-1',2,'123','WebGL')");
         assertEquals(409,assertThrows(ServiceException.class,()->service.issue("PUB-1",300,"StandaloneWindows64")).getCode());
         assertNotNull(service.issue("PUB-1",300,"WebGL").get("ticketId"));
@@ -45,6 +54,7 @@ class ScenePublicationTicketServiceTest {
                 .replace("ENGINE=InnoDB DEFAULT CHARSET=utf8mb4", "");
         for (String sql : publicationSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
         for (String sql : ticketSchema.split(";")) if (!sql.isBlank()) jdbc.execute(sql);
+        jdbc.execute("CREATE TABLE wx_3d_scene_publication_resource(publication_id VARCHAR(40),tenant_id BIGINT,resource_key VARCHAR(100),platform VARCHAR(32))");
         // 旧票据与历史资源均按网页平台回填。
         jdbc.execute("ALTER TABLE wx_3d_scene_publication_ticket ADD COLUMN platform VARCHAR(32) DEFAULT 'WebGL' NOT NULL");
         jdbc.execute(Files.readString(Path.of("../deploy/test148/migrations/scene02/001-scene-grant.up.sql"))

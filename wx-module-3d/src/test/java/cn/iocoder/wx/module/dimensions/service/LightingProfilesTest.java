@@ -16,6 +16,26 @@ class LightingProfilesTest {
         if (directional) caps.add("directional");
         return p;
     }
+    @Test void singlePlatformUsesOnlyItsRealManifestAndRejectsGeographicOrUnknownTargets() {
+        profiles.anchor=true;
+        for (String platform:List.of("WebGL","StandaloneWindows64")) {
+            var manifests=json.createObjectNode();
+            manifests.set(platform,profile(false));
+            assertEquals(List.of(platform),LightingProfiles.platforms(manifests));
+            profiles.require(manifests,null);
+            assertTrue(profiles.declared(manifests).geoHeadingDegrees().isEmpty());
+            assertThrows(ServiceException.class,()->profiles.require(manifests,json.getNodeFactory().numberNode(0)));
+            manifests.set(platform,profile(true));
+            assertThrows(ServiceException.class,()->profiles.require(manifests,null));
+        }
+        var invalid=json.createObjectNode();
+        assertThrows(ServiceException.class,()->profiles.require(invalid,null));
+        invalid.set("other",profile(false));
+        assertThrows(ServiceException.class,()->profiles.require(invalid,null));
+        invalid.set("WebGL",profile(false));
+        assertThrows(ServiceException.class,()->profiles.require(invalid,null));
+    }
+
     @Test void anchorAndRotationHaveIndependentGates() {
         assertEquals(List.of(),profiles.advertised().get(0).geoHeadingDegrees());
         profiles.rotated=true;

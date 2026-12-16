@@ -31,34 +31,38 @@ public class ScenePublicationDependencyService {
         return lightingPins(root,tenant,sourcePublication);
     }
 
-    /** 双端以同一逻辑键集展开，普通编辑新增资源仍只使用旧的网页授权，禁止假定存在桌面版本。 */
+    /** 双端时沿用网页主编号，单端仅认所选端。新增市场模型没有桌面授权，禁止借用网页编号。 */
     List<Pin> lightingPins(JsonNode root,long tenant,String sourcePublication) {
         var lighting=root.path("lightingTemplate");
         String lightKey=field(lighting,"lightingResourceKey");
         var manifests=lighting.path("platformManifests");
-        if (lightKey.isBlank() || !manifests.isObject() || manifests.size()!=2) throw invalid();
+        if (lightKey.isBlank()) throw invalid();
         lightingProfiles.require(manifests,lighting.has("geoAnchor") ? lighting.path("headingDegrees") : null);
-        Map<String,String> webIds=new HashMap<>();
-        Set<String> desktopKeys=new HashSet<>();
+        var platforms=LightingProfiles.platforms(manifests);
+        String primary=manifests.has("WebGL")?"WebGL":"StandaloneWindows64";
+        Set<String> expected=null;
         List<Pin> result=new ArrayList<>();
-        for (String platform:List.of("StandaloneWindows64","WebGL")) {
-            var manifest=manifests.path(platform);
-            var entries=manifest.path("resources");
+        for (String platform:platforms) {
+            var entries=manifests.path(platform).path("resources");
             if (!entries.isArray() || entries.size()<2 || entries.size()>256) throw invalid();
             var selected=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode();
+            Map<String,String> ids=new HashMap<>();
             for (var entry:entries) {
                 String key=field(entry,"resourceKey");
-                if (!entry.isObject() || !entry.has("revision") || !entry.has("contentHash") || !entry.has("manifestSha256")) throw invalid();
-                if ("WebGL".equals(platform)) webIds.put(key,field(entry,"assetId")); else desktopKeys.add(key);
+                if (!entry.isObject() || !entry.has("revision") || !entry.has("contentHash") || !entry.has("manifestSha256")
+                        || ids.put(key,field(entry,"assetId"))!=null) throw invalid();
                 var resource=(com.fasterxml.jackson.databind.node.ObjectNode)entry.deepCopy();
                 selected.add(resource.put("kind",key.equals(lightKey)?"LIGHTING":"unity-model"));
             }
-            if ("WebGL".equals(platform)) {
-                if (!webIds.keySet().equals(desktopKeys) || !webIds.containsKey(lightKey)) throw invalid();
+            if (!ids.containsKey(lightKey) || expected!=null && !expected.equals(ids.keySet())) throw invalid();
+            expected=ids.keySet();
+            if (primary.equals(platform)) {
                 for (var entry:root.path("resources")) {
                     String key=field(entry,"resourceKey");
-                    if (!webIds.containsKey(key)) selected.add(entry);
-                    else if (key.equals(lightKey) || !webIds.get(key).equals(field(entry,"assetId"))
+                    if (!ids.containsKey(key)) {
+                        if (!"WebGL".equals(primary) && !"image".equals(field(entry,"kind"))) throw invalid();
+                        selected.add(entry);
+                    } else if (key.equals(lightKey) || !ids.get(key).equals(field(entry,"assetId"))
                             || !"unity-model".equals(field(entry,"kind"))) throw invalid();
                 }
             }

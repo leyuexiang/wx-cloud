@@ -65,15 +65,16 @@ public class ScenePublicationTicketService {
         if (publications.size() != 1) throw new ServiceException(404, "发布记录不存在或已撤销");
         var publication = publications.get(0);
         long owner = ((Number) publication.get("tenant_id")).longValue();
-        // 网页端新增的普通市场资源不能凭同名键推断桌面版本。整份目录齐备后再发桌面票据。
-        if ("StandaloneWindows64".equals(platform) && !jdbc.queryForList("""
+        // 两个方向都要求目标平台覆盖全部固定资源。纯二维发布没有固定模型，仍按原规则签发。
+        if (!jdbc.queryForList("""
                 SELECT 1 FROM wx_3d_scene_publication_resource w
-                WHERE w.publication_id=? AND w.tenant_id=? AND w.platform='WebGL'
+                WHERE w.publication_id=? AND w.tenant_id=? AND w.platform<>?
                   AND NOT EXISTS (SELECT 1 FROM wx_3d_scene_publication_resource d
                       WHERE d.publication_id=w.publication_id AND d.tenant_id=w.tenant_id
-                      AND d.resource_key=w.resource_key AND d.platform='StandaloneWindows64')
+                      AND d.resource_key=w.resource_key AND d.platform=?)
                 LIMIT 1
-                """,publicationId,owner).isEmpty()) throw new ServiceException(409,"发布资源缺少桌面平台固定版本");
+                """,publicationId,owner,platform,platform).isEmpty())
+            throw new ServiceException(409,"WebGL".equals(platform)?"发布资源缺少网页平台固定版本":"发布资源缺少桌面平台固定版本");
         String raw = randomToken();
         String ticketId = "TKT-" + IdWorker.getId();
         jdbc.update("INSERT INTO wx_3d_scene_publication_ticket(id,ticket_id,publication_id,tenant_id,token_hash,scope,status,expires_time,created_by,scene_grant_id,platform) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
