@@ -75,6 +75,27 @@ class ScenePublicationFileServiceTest {
         ReflectionTestUtils.setField(service, "signer", signer);
     }
 
+    @Test void draftPinsRequireExactOwnershipEvenWithCaseInsensitiveColumns() throws Exception {
+        // 草稿表与历史资源表的文本列排序规则可能不同。模拟宽松比较，确保跨表归属仍按原文核对。
+        jdbc.execute("ALTER TABLE wx_3d_resource ALTER COLUMN resource_scope VARCHAR_IGNORECASE(32)");
+        jdbc.execute("CREATE TABLE wx_3d_scene(id BIGINT,tenant_id BIGINT,deleted INT)");
+        jdbc.execute("CREATE TABLE wx_3d_scene_revision(tenant_id BIGINT,scene_id BIGINT,revision_no INT)");
+        jdbc.execute("CREATE TABLE wx_3d_scene_revision_resource(tenant_id BIGINT,scene_id BIGINT,revision_no INT,platform VARCHAR(32),resource_key VARCHAR(160),resource_id BIGINT,resource_revision BIGINT,operation_id VARCHAR(36))");
+        jdbc.update("INSERT INTO wx_3d_scene VALUES(31,2,0)");
+        jdbc.update("INSERT INTO wx_3d_scene_revision VALUES(2,31,1)");
+        jdbc.update("INSERT INTO wx_3d_scene_revision_resource VALUES(2,31,1,'WebGL','model',21,1,'operation')");
+        ReflectionTestUtils.setField(service,"access",access);
+        when(access.actor()).thenReturn(new ArtResourceAccess.Actor(1,2));
+        var body=new ObjectMapper().createObjectNode().put("sceneId","31").put("revisionNo",1).put("platform","WebGL");
+        body.putArray("resourceKeys").add("model");
+        var rows=(List<?>)service.draftResources(body).get("resources");
+        assertEquals("1",((Map<?,?>)rows.get(0)).get("revision"));
+        jdbc.update("UPDATE wx_3d_resource SET resource_scope='tenant_shared'");
+        assertThrows(ServiceException.class,()->service.draftResources(body));
+        jdbc.update("UPDATE wx_3d_resource SET resource_scope='TENANT_SHARED',tenant_id='3'");
+        assertThrows(ServiceException.class,()->service.draftResources(body));
+    }
+
     @Test void listAndFileKeepHistoricalVersionWithoutLoginIdentity() {
         var list = (List<?>) service.list("ticket").get("resources");
         assertEquals(1, list.size());

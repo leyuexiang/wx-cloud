@@ -91,13 +91,14 @@ public class ScenePublicationFileService {
                 || keys.isEmpty() || keys.size()>256 || !ArtResourceManifestVerifier.PLATFORMS.contains(platform)) throw invalid();
         String sql="""
                 SELECT b.*,o.resource_scope,o.tenant_id resource_tenant_id,o.after_snapshot snapshot_json,
-                       o.after_snapshot committed_snapshot,r.id visible_id,o.id committed_id
+                       o.after_snapshot committed_snapshot,r.id visible_id,o.id committed_id,
+                       r.resource_scope visible_scope,r.tenant_id visible_tenant
                 FROM wx_3d_scene_revision_resource b
                 JOIN wx_3d_scene s ON s.tenant_id=b.tenant_id AND s.id=b.scene_id AND s.deleted=0
                 JOIN wx_3d_scene_revision v ON v.tenant_id=b.tenant_id AND v.scene_id=b.scene_id AND v.revision_no=b.revision_no
                 JOIN wx_3d_resource_operation o ON o.id=b.operation_id AND o.resource_id=b.resource_id
                      AND o.committed_revision=b.resource_revision AND o.status='COMMITTED'
-                JOIN wx_3d_resource r ON r.id=b.resource_id AND r.resource_scope=o.resource_scope AND r.tenant_id=o.tenant_id
+                JOIN wx_3d_resource r ON r.id=b.resource_id
                      AND r.del_flag='0' AND r.content_state='READY'
                 WHERE b.tenant_id=:tenant AND b.scene_id=:scene AND b.revision_no=:revision AND b.platform=:platform
                      AND b.resource_key IN (:keys) ORDER BY b.resource_key
@@ -106,6 +107,9 @@ public class ScenePublicationFileService {
                 "revision",revision.asInt(),"platform",platform,"keys",keys));
         if (rows.size()!=keys.size()) throw invalid();
         for (var row:rows) {
+            // 历史资源表和操作表的文本排序规则不同。按资源主键关联，在读取快照和签发前逐字核对归属。
+            if (row.get("resource_scope")==null || !row.get("resource_scope").equals(row.get("visible_scope"))
+                    || row.get("resource_tenant_id")==null || !row.get("resource_tenant_id").equals(row.get("visible_tenant"))) throw invalid();
             try {
                 var snapshot=parser.parse(text(row.get("snapshot_json")).getBytes(StandardCharsets.UTF_8)).path("resource");
                 row.put("content_hash",snapshot.path("content_hash").asText());
