@@ -31,7 +31,9 @@ class IotStateConfigurationTest {
             .withUserConfiguration(IotStateProjectionConfiguration.class, IotStateEventConsumer.class, IotStateController.class)
             .withBean(StringRedisTemplate.class, () -> mock(StringRedisTemplate.class))
             .withBean(SecurityFrameworkService.class, () -> mock(SecurityFrameworkService.class))
-            .withBean(Dim3dSceneService.class, () -> mock(Dim3dSceneService.class))
+            // 直接注册测试替身，避免容器继续为模拟对象注入场景图片和光照等业务依赖。
+            .withInitializer(context -> context.getBeanFactory()
+                    .registerSingleton("dim3dSceneService", mock(Dim3dSceneService.class)))
             .withBean(ScenePublicationTicketService.class, () -> mock(ScenePublicationTicketService.class))
             .withBean(ObjectMapper.class, ObjectMapper::new)
             .withBean(org.springframework.jdbc.core.JdbcTemplate.class, () -> mock(org.springframework.jdbc.core.JdbcTemplate.class))
