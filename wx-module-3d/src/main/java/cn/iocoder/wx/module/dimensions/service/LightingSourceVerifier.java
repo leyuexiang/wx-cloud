@@ -37,11 +37,13 @@ record LightingSourceVerifier(JdbcTemplate jdbc, ArtResourceObjectStore store, A
             if (!row.get("id").equals(operations.path(platform).asText())
                     || !ArtResourceManifestVerifier.LIGHTING.equals(saved.path("content_format").asText())) throw invalid();
             String prefix=saved.path("storage_prefix").asText(),path=saved.path("manifest_path").asText();
-            var main=parser.verify(store.readManifest(prefix,path),saved.path("id").asText(),saved.path("manifest_sha256").asText(),path);
+            var metadata=store.lighting(prefix);
+            var main=parser.verify(metadata.read(path),saved.path("id").asText(),saved.path("manifest_sha256").asText(),path);
+            metadata.packages(main);
             if (!platform.equals(main.platform()) || !main.format().equals(ArtResourceManifestVerifier.LIGHTING)) throw invalid();
             String dataPath=main.entry().get("lightingManifestPath");
             var file=main.files().stream().filter(f->f.path().equals(dataPath)).findFirst().orElseThrow(LightingSourceVerifier::invalid);
-            byte[] data=store.readManifest(prefix,dataPath);
+            byte[] data=metadata.read(dataPath);
             if (data.length!=file.size() || !file.sha256().equals(ArtResourceManifestVerifier.sha256(data))) throw invalid();
             var root=parser.parse(data);
             if (!LightingProfiles.sidecar(root).equals(LightingProfiles.read(lighting.path("platformManifests").path(platform)))) throw invalid();

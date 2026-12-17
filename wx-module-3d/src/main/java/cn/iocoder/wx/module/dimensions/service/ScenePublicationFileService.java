@@ -140,11 +140,23 @@ public class ScenePublicationFileService {
                                          ScenePublicationTicketService.ResourceGrant grant,JsonNode draft) {
         JsonNode snapshot = binding(row, tenant);
         String prefix = snapshot.path("storage_prefix").asText(), manifest = snapshot.path("manifest_path").asText();
-        var files = resources.verifiedSnapshotFiles(snapshot, row.get("resource_id").toString(), row.get("content_hash").toString(), prefix, manifest);
+        // 主清单请求一次返回同一操作的全部逻辑清单，并签发真实入口包。其他请求仅能访问物理包。
+        String inline=null;
+        List<ArtResourceManifestVerifier.FileSpec> files;
+        if (ArtResourceManifestVerifier.LIGHTING.equals(snapshot.path("content_format").asText())) {
+            var metadata=store.lighting(prefix);
+            var main=resources.verifiedLighting(snapshot,metadata);
+            files=metadata.packages(main);
+            if (path.equals(manifest)) {
+                inline=metadata.response();
+                path=main.entry().get("packagePath");
+            }
+        } else files = resources.verifiedSnapshotFiles(snapshot, row.get("resource_id").toString(), row.get("content_hash").toString(), prefix, manifest);
         // 两类共享存储均按冻结清单授权，签名映射到该修订实际引用的对象路径。
         String objectPath = path;
         if (!path.equals(manifest)) {
-            var member = files.stream().filter(file -> file.path().equals(path)).findFirst()
+            String requested=path;
+            var member = files.stream().filter(file -> file.path().equals(requested)).findFirst()
                     .orElseThrow(() -> new ServiceException(404, "文件不属于发布资源清单"));
             if (ArtResourceBindingManifest.isSharedFormat(snapshot.path("content_format").asText())) {
                 String domain = shared.revisionDomain(row.get("resource_id").toString(), row.get("resource_revision").toString(),
@@ -172,6 +184,8 @@ public class ScenePublicationFileService {
             if (!current.equals(grant)) throw new ServiceException(401, "访问票据已失效");
             signed = signer.signUntil(prefix, objectPath, current.expiresAt());
         }
+        if (inline!=null) return Map.of("fileUrl",signed.get("manifestUrl"),"downloadExpiresAt",signed.get("downloadExpiresAt"),
+                LightingMetadata.FIELD,inline);
         return Map.of("fileUrl", signed.get("manifestUrl"), "downloadExpiresAt", signed.get("downloadExpiresAt"));
     }
 

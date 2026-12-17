@@ -24,12 +24,19 @@ public class ArtResourceClosureVerifier {
     /** 多个模型资源可映射到同一物理包对象；只有入口包改从共享前缀读取，目录及依赖清单仍按资源校验。 */
     void verify(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode binding,
                 ArtResourcePackageService.SharedPackage sharedPackage) {
+        verify(prefix,verified,binding,sharedPackage,null);
+    }
+
+    void verify(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode binding,
+                ArtResourcePackageService.SharedPackage sharedPackage, LightingMetadata metadata) {
         Map<String,ArtResourceManifestVerifier.FileSpec> files=new HashMap<>();
         verified.files().forEach(file->files.put(file.path(),file));
-        JsonNode packs=manifest.parse(store.readManifest(prefix,verified.entry().get("packManifestPath")));
-        JsonNode catalog=manifest.parse(store.readManifest(prefix,verified.entry().get("catalogPath")));
-        version(packs);version(catalog);
         boolean independent = ArtResourceManifestVerifier.LIGHTING.equals(verified.format());
+        if (independent != (metadata!=null)) fail();
+        java.util.function.Function<String,byte[]> read = metadata==null ? path->store.readManifest(prefix,path) : metadata::read;
+        JsonNode packs=manifest.parse(read.apply(verified.entry().get("packManifestPath")));
+        JsonNode catalog=manifest.parse(read.apply(verified.entry().get("catalogPath")));
+        version(packs);version(catalog);
         if(!verified.platform().equals(text(packs,"platform")) || !verified.platform().equals(text(catalog,"platform"))) fail();
         Map<String,JsonNode> packIndex=index(packs.get("packs"),"packId");
         Map<String,JsonNode> resources=index(catalog.get("resources"),"key");
@@ -57,7 +64,7 @@ public class ArtResourceClosureVerifier {
         JsonNode owner=null;
         for(JsonNode resource:resources.values()){
             JsonNode pack=packIndex.get(text(resource,"packId"));
-            if(pack==null || strings(pack.get("assetNames")).stream().noneMatch(name->name.equalsIgnoreCase(text(resource,"assetName"))))fail();
+            if(pack==null || !independent && strings(pack.get("assetNames")).stream().noneMatch(name->name.equalsIgnoreCase(text(resource,"assetName"))))fail();
             if(!strings(resource.get("dependencies")).equals(packDependencies.get(text(resource,"packId"))))fail();
             text(resource,"resourceVersion");
             if(text(resource,"assetName").equals(verified.entry().get("assetName"))
@@ -73,8 +80,8 @@ public class ArtResourceClosureVerifier {
                 if (!paths.add(verified.entry().get(field))) fail();
             if (!paths.equals(files.keySet())) fail();
             if (files.get(verified.entry().get("lightingManifestPath")).size()>1_048_576) fail();
-            for (var pack:packIndex.values()) if (pack.path("assetNames").size()!=1 || !pack.path("dependencies").isEmpty()) fail();
-            JsonNode light = manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
+            verifyLightingPacks(packIndex,resources);
+            JsonNode light = manifest.parse(metadata.read(verified.entry().get("lightingManifestPath")));
             verifyLighting(light, owner, resources, packIndex.keySet());
             return;
         }
@@ -91,6 +98,22 @@ public class ArtResourceClosureVerifier {
             JsonNode light=manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
             lighting(light,owner,resources);
         }else if(resources.values().stream().anyMatch(row->text(row,"kind").equalsIgnoreCase("Lighting")))fail();
+    }
+
+    /** 包名与目录一一核对。原生包会把路径改为小写，不能借大小写差异重复声明同一资产。 */
+    static void verifyLightingPacks(Map<String,JsonNode> packs,Map<String,JsonNode> resources) {
+        Map<String,Set<String>> names=new HashMap<>();
+        for (var resource:resources.values()) {
+            var expected=names.computeIfAbsent(text(resource,"packId"),k->new TreeSet<>(String.CASE_INSENSITIVE_ORDER));
+            if (!expected.add(text(resource,"assetName"))) fail();
+        }
+        if (!names.keySet().equals(packs.keySet())) fail();
+        packs.forEach((id,pack)->{
+            var expected=names.get(id);
+            if (!strings(pack.get("dependencies")).isEmpty()) fail();
+            for (String name:strings(pack.get("assetNames"))) if (!expected.remove(name)) fail();
+            if (!expected.isEmpty()) fail();
+        });
     }
 
     /** 清单内局部图集编号必须连续。渲染器身份只在同一摆放中唯一，允许同模型复用。 */

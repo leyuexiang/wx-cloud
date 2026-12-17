@@ -42,11 +42,16 @@ public class ArtResourceTransactionService {
     public Map<String,Object> uploadTargets(String operation,JsonNode body){
         var actor=access.actor();
         boolean declaresSharedPackage = body != null && body.has("sharedPackagePath");
-        exact(body, declaresSharedPackage ? Set.of("files","sharedPackagePath") : Set.of("files"));JsonNode rows=body.get("files");
+        boolean inline=body!=null && body.has(LightingMetadata.FIELD);
+        exact(body, inline ? Set.of("files",LightingMetadata.FIELD) :
+                declaresSharedPackage ? Set.of("files","sharedPackagePath") : Set.of("files"));
+        if (inline) new LightingMetadata(body.get(LightingMetadata.FIELD));
+        JsonNode rows=body.get("files");
         if(!rows.isArray()||rows.isEmpty()||rows.size()>4096)bad();
         TreeMap<String,JsonNode> sorted=new TreeMap<>();long total=0;
         for(JsonNode row:rows){
             exact(row,Set.of("path","size","sha256"));String path=text(row,"path");ArtResourceManifestVerifier.requirePath(path);
+            if (inline && LightingMetadata.NAMES.contains(path)) bad();
             if(!row.path("size").isIntegralNumber() || !row.path("size").canConvertToLong())bad();
             long size=row.get("size").asLong();
             if(size<1||size>ArtResourceManifestVerifier.MAX_FILE_BYTES||!ArtResourceManifestVerifier.digest(text(row,"sha256"))||sorted.putIfAbsent(path,row)!=null)bad();
@@ -56,12 +61,18 @@ public class ArtResourceTransactionService {
         String sharedPath = declaresSharedPackage ? text(body,"sharedPackagePath",512) : null;
         String prefix=tx(()->{
             var op=operation(operation,actor,true);live(op);
-            // 已知资源类型时在签发上传目标前阻断超限文件，避免浪费上传带宽。
-            if (sorted.values().stream().anyMatch(file -> file.path("size").asLong()>ArtResourceManifestVerifier.MAX_SCENE_PACK_BYTES)
-                    && "LIGHTING".equals(jdbc.queryForObject("SELECT resource_type FROM wx_3d_resource WHERE id=?",String.class,op.get("resource_id"))))
+            // 旧式光照请求在签发前即拒绝，不为散文件分配上传目标。
+            boolean lighting="LIGHTING".equals(jdbc.queryForObject("SELECT resource_type FROM wx_3d_resource WHERE id=?",String.class,op.get("resource_id")));
+            if (lighting!=inline || lighting && sorted.values().stream()
+                    .anyMatch(file -> file.path("size").asLong()>ArtResourceManifestVerifier.MAX_SCENE_PACK_BYTES))
                 throw ServiceException.of(INVALID_CLOSURE);
             if(!Set.of("CREATE","REPLACE").contains(op.get("operation_type"))||!Set.of("UPLOADING","FAILED").contains(op.get("status")))throw ServiceException.of(INVALID_OPERATION_STATE);
             ObjectNode state=state(op);
+            if (inline && (!"GLOBAL_SYSTEM".equals(op.get("resource_scope")) || state.has("unityProjectKey")))
+                throw ServiceException.of(INVALID_OPERATION_STATE);
+            if (state.has("filePlan") && !Objects.equals(state.get(LightingMetadata.FIELD),body.get(LightingMetadata.FIELD)))
+                throw ServiceException.of(IDEMPOTENCY_CONFLICT);
+            if (inline) state.set(LightingMetadata.FIELD,body.get(LightingMetadata.FIELD).deepCopy());
             if (state.has("sharedPackageId")) {
                 if (!declaresSharedPackage || !sharedPath.equals(state.path("sharedPackagePath").asText())) bad();
                 var shared = packages.requireReady(text(state,"sharedPackageId",36), (String)op.get("resource_scope"),
@@ -152,13 +163,18 @@ public class ArtResourceTransactionService {
     }
     private Map<String,Object> validateAndFreeze(Map<String,Object> op,ObjectNode state,JsonNode request){
         String stage=staging(op),path=request.get("manifestPath").asText();
-        byte[] bytes=store.readManifest(stage,path);
+        boolean lighting=ArtResourceManifestVerifier.LIGHTING.equals(text(request,"contentFormat"));
+        if (lighting!=state.has(LightingMetadata.FIELD) || lighting && !LightingMetadata.MAIN.equals(path))
+            throw ServiceException.of(INVALID_CLOSURE);
+        var metadata=lighting?new LightingMetadata(state.get(LightingMetadata.FIELD)):null;
+        byte[] bytes=lighting?metadata.read(path):store.readManifest(stage,path);
         var checked=verifier.verify(bytes,op.get("resource_id").toString(),request.get("manifestSha256").asText(),path);
         if (!checked.format().equals(text(request,"contentFormat")) || !checked.platform().equals(text(request,"platform")))
             throw ServiceException.of(CHECKSUM_MISMATCH);
         if(!checked.contentHash().equals(request.get("contentHash").asText())||!checked.compatibility().equals(request.get("appCompatibility").asText()))throw ServiceException.of(CHECKSUM_MISMATCH);
-        Map<String,ArtResourceManifestVerifier.FileSpec> expected=new TreeMap<>();checked.files().forEach(file->expected.put(file.path(),file));
-        expected.put(path,new ArtResourceManifestVerifier.FileSpec(path,bytes.length,checked.manifestSha256()));
+        Map<String,ArtResourceManifestVerifier.FileSpec> expected=new TreeMap<>();
+        (lighting?metadata.packages(checked):checked.files()).forEach(file->expected.put(file.path(),file));
+        if (!lighting) expected.put(path,new ArtResourceManifestVerifier.FileSpec(path,bytes.length,checked.manifestSha256()));
         if(state.get("filePlan").size()!=expected.size())throw ServiceException.of(INVALID_CLOSURE);
         for(JsonNode row:state.get("filePlan")){
             var file=expected.get(row.get("path").asText());
@@ -187,7 +203,8 @@ public class ArtResourceTransactionService {
         for(var file:expected.values())if(shared==null||!file.path().equals(sharedPath))ownedFiles.add(file);
         store.freeze(stage,frozen,ownedFiles);
         // 检查冻结后的JSON关联，不能依赖可能仍可写入的暂存清单。
-        if (state.has("unityProjectKey")) closure.verify(frozen, checked, state, shared);
+        if (lighting) closure.verify(frozen,checked,null,null,metadata);
+        else if (state.has("unityProjectKey")) closure.verify(frozen, checked, state, shared);
         else closure.verify(frozen, checked);
         Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format",checked.format());pointer.put("platform",checked.platform());pointer.put("app_compatibility",checked.compatibility());pointer.put("shared_package_id",shared==null?null:shared.id());pointer.put("shared_package_path",sharedPath);pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
     }
@@ -211,11 +228,13 @@ public class ArtResourceTransactionService {
             result.put("del_flag", "0"); result.put("directories", snapshot.path("directories"));
             result.put("binding", bindings.get(0)); result.put("kind", checked.kind()); return result;
         }
-        byte[] bytes=store.readManifest(prefix,path);var checked=verifier.verify(bytes,op.get("resource_id").toString(),text(resource,"manifest_sha256"),path);
+        var metadata=ArtResourceManifestVerifier.LIGHTING.equals(format)?store.lighting(prefix):null;
+        byte[] bytes=metadata==null?store.readManifest(prefix,path):metadata.read(path);
+        var checked=verifier.verify(bytes,op.get("resource_id").toString(),text(resource,"manifest_sha256"),path);
         ArtResourcePackageService.SharedPackage shared = null;
         String sharedId = resource.hasNonNull("shared_package_id") ? resource.path("shared_package_id").asText() : null;
         String sharedPath = resource.hasNonNull("shared_package_path") ? resource.path("shared_package_path").asText() : null;
-        for(var file:checked.files()) {
+        for(var file:metadata==null?checked.files():metadata.packages(checked)) {
             if (sharedId != null && file.path().equals(sharedPath)) {
                 shared = packages.requireReady(sharedId, resource.path("resource_scope").asText(),
                         resource.path("tenant_id").asText(), resource.path("unity_project_key").asText());
@@ -231,7 +250,8 @@ public class ArtResourceTransactionService {
                 .put("unityProjectKey",resource.path("unity_project_key").asText())
                 .put("unityResourceId",resource.path("unity_resource_id").asText())
                 .put("unityPrefabGuid",resource.path("unity_prefab_guid").asText());
-        closure.verify(prefix,checked,binding,shared);
+        if (metadata==null) closure.verify(prefix,checked,binding,shared);
+        else closure.verify(prefix,checked,binding,shared,metadata);
         Map<String,Object> result=new HashMap<>();for(String key:POINTER)result.put(key,resource.hasNonNull(key)?resource.path(key).asText():null);result.put("del_flag","0");result.put("directories",snapshot.path("directories"));return result;
     }
     private boolean finish(String operation,ArtResourceAccess.Actor actor,Map<String,Object> reserved,Map<String,Object> pointer){

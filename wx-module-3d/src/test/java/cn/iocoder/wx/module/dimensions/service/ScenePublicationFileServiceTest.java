@@ -88,6 +88,37 @@ class ScenePublicationFileServiceTest {
         verifyNoInteractions(access);
     }
 
+    @Test void lightingReturnsInlineDataOnlyWithAuthorizedEntryBundle() throws Exception {
+        var json=new ObjectMapper();
+        var main=json.createObjectNode().put("schemaVersion","wx.art-resource.v1").put("resourceId","21")
+                .put("contentFormat",ArtResourceManifestVerifier.LIGHTING).put("platform","WebGL").put("appCompatibility","test");
+        main.putObject("entry").put("kind","LIGHTING").put("assetName","light").put("packagePath","textures")
+                .put("catalogPath","ArtResourceCatalog.json").put("packManifestPath","ArtPackManifest.json")
+                .put("lightingManifestPath","lighting.json");
+        var data=json.createObjectNode();
+        var files=main.putArray("files");
+        for(String key:List.of("ArtResourceCatalog.json","ArtPackManifest.json","lighting.json")) {
+            data.put(key,"e30=");
+            files.addObject().put("path",key).put("size","2").put("sha256",ArtResourceManifestVerifier.sha256(json.writeValueAsBytes(json.createObjectNode())));
+        }
+        files.addObject().put("path","textures").put("size","10").put("sha256","a".repeat(64));
+        String hash=new ArtResourceManifestVerifier().canonicalHash(main);
+        byte[] raw=json.writeValueAsBytes(main.put("contentHash",hash));
+        var digest=ArtResourceManifestVerifier.sha256(raw);
+        data.put("manifest.json",Base64.getEncoder().encodeToString(raw));
+        var snapshot=json.readTree(jdbc.queryForObject("SELECT snapshot_json FROM wx_3d_scene_publication_resource",String.class));
+        ((com.fasterxml.jackson.databind.node.ObjectNode)snapshot.get("resource")).put("content_format",ArtResourceManifestVerifier.LIGHTING)
+                .put("manifest_sha256",digest).put("content_hash",hash);
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET resource_key='light',content_hash=?,manifest_sha256=?,snapshot_json=?",hash,digest,snapshot.toString());
+        jdbc.update("UPDATE wx_3d_resource_operation SET after_snapshot=?",snapshot.toString());
+        when(store.lighting("resources/old/")).thenReturn(new LightingMetadata(data));
+        var signed=service.file("ticket","light","manifest.json");
+        assertEquals(data,json.readTree(signed.get("lightingMetadata")));
+        verify(signer).signUntil("resources/old/","textures",grant.expiresAt());
+        assertThrows(ServiceException.class,()->service.file("ticket","light","lighting.json"));
+        verifyNoMoreInteractions(signer);
+    }
+
     @Test void traversalUnknownResourceAndPrivateSidecarsNeverSign() {
         assertThrows(ServiceException.class, () -> service.file("ticket", "other", "models/car"));
         assertThrows(ServiceException.class, () -> service.file("ticket", "model", "../secret"));

@@ -57,6 +57,8 @@ public class ArtResourceService {
         var row=visible(id,actor,false);
         if(!"READY".equals(row.get("content_state"))) throw ServiceException.of(NOT_VISIBLE);
         String format = Objects.toString(row.get("content_format"), "");
+        // 光照只能按场景授权的固定修订打开，没有可签发的独立主清单对象。
+        if (ArtResourceManifestVerifier.LIGHTING.equals(format)) throw ServiceException.of(INCOMPATIBLE_PLAYER);
         if (ArtResourceBindingManifest.isSharedFormat(format) &&
                 (acceptedFormats == null || acceptedFormats.length() > 256 ||
                  !Arrays.asList(acceptedFormats.split(",", -1)).contains(format)))
@@ -97,6 +99,8 @@ public class ArtResourceService {
         ArtResourceManifestVerifier.requirePath(path);
         JsonNode snapshot = committedSnapshot(id, revision, contentHash, row);
         String prefix=snapshot.path("storage_prefix").asText(), manifest=snapshot.path("manifest_path").asText();
+        if (ArtResourceManifestVerifier.LIGHTING.equals(snapshot.path("content_format").asText()))
+            throw ServiceException.of(INCOMPATIBLE_PLAYER);
         var files=verifiedSnapshotFiles(snapshot,id,contentHash,prefix,manifest);
         if(!path.equals(manifest) && files.stream().noneMatch(file->file.path().equals(path)))
             throw ServiceException.of(NOT_VISIBLE);
@@ -215,7 +219,11 @@ public class ArtResourceService {
                         !checked.compatibility().equals(snapshot.path("app_compatibility").asText())) throw ServiceException.of(CHECKSUM_MISMATCH);
                 return checked.files();
             }
-            case "unity.assetbundle.v1", ArtResourceManifestVerifier.LIGHTING -> {
+            case ArtResourceManifestVerifier.LIGHTING -> {
+                var metadata=store.lighting(prefix);
+                return metadata.packages(verifiedLighting(snapshot,metadata));
+            }
+            case "unity.assetbundle.v1" -> {
                 var checked=verifier.verify(store.readManifest(prefix,manifest),id,digest,manifest);
                 // 历史快照缺省字段保持兼容；有明确平台/兼容标识时必须与真实清单一致。
                 if(!contentHash.equals(checked.contentHash())
@@ -235,6 +243,18 @@ public class ArtResourceService {
             default -> throw ServiceException.of(INVALID_CLOSURE);
         }
     }
+    ArtResourceManifestVerifier.Verified verifiedLighting(JsonNode snapshot, LightingMetadata metadata) {
+        String path=snapshot.path("manifest_path").asText();
+        if (!LightingMetadata.MAIN.equals(path)) throw ServiceException.of(INVALID_CLOSURE);
+        var main=verifier.verify(metadata.read(path),snapshot.path("id").asText(),snapshot.path("manifest_sha256").asText(),path);
+        if (!main.contentHash().equals(snapshot.path("content_hash").asText()) ||
+                !main.format().equals(snapshot.path("content_format").asText()) ||
+                !main.platform().equals(snapshot.path("platform").asText()) ||
+                !main.compatibility().equals(snapshot.path("app_compatibility").asText()))
+            throw ServiceException.of(CHECKSUM_MISMATCH);
+        return main;
+    }
+
     public Map<String,Object> create(JsonNode body) {
         return create(body,false);
     }

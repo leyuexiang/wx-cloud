@@ -20,6 +20,26 @@ public class ArtResourceObjectStore {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ArtResourceObjectStore.class);
     @Resource(name = "3dMinioClient") private MinioClient minio;
     @Resource private MinioConfigInfo config;
+    @Resource private org.springframework.jdbc.core.JdbcTemplate jdbc;
+    @Resource private com.fasterxml.jackson.databind.ObjectMapper json;
+
+    /** 只接收已授权修订快照的冻结前缀。恢复旧修订时沿用产生该前缀的原始提交操作。 */
+    LightingMetadata lighting(String prefix) {
+        String[] parts=prefix.split("/",-1);
+        if (parts.length!=9 || !parts[0].equals("resources") || !parts[1].equals("GLOBAL_SYSTEM") ||
+                !parts[2].equals("0") || !parts[4].equals("operations") || !parts[6].equals("frozen") ||
+                !parts[8].isEmpty()) throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
+        var rows=jdbc.queryForList("SELECT candidate_descriptor FROM wx_3d_resource_operation WHERE id=? AND storage_prefix=? AND status='COMMITTED'",
+                String.class,parts[5],prefix.substring(0,prefix.lastIndexOf("frozen/")));
+        if (rows.size()!=1) throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
+        try {
+            var state=json.readTree(rows.get(0));
+            if (!parts[7].equals(state.path("attempt").textValue()) ||
+                    !ArtResourceManifestVerifier.LIGHTING.equals(state.path("commit").path("contentFormat").textValue()))
+                throw ServiceException.of(SNAPSHOT_UNAVAILABLE);
+            return new LightingMetadata(state.get(LightingMetadata.FIELD));
+        } catch (IOException e) { throw ServiceException.of(INVALID_CLOSURE); }
+    }
     private static final int BUFFER_BYTES = 64 * 1024;
 
     public byte[] readManifest(String prefix, String path) {

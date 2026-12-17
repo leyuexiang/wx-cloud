@@ -21,6 +21,65 @@ class ArtResourceClosureVerifierTest {
     }
     void verify() throws Exception { verify(null); }
 
+    /** 同一原生包同时装入绑定文本和六张颜色图，所有逻辑文件来自操作记录。 */
+    @Test void onePhysicalBundleWithSixLightmaps() throws Exception {
+        packs.put("projectId","1");
+        catalog.put("projectId","1");
+        var names=(ArrayNode)packs.path("packs").get(0).path("assetNames");
+        names.removeAll().add("light");
+        var rows=catalog.putArray("resources");
+        rows.addObject().put("key","scene-lighting/test").put("kind","LightingManifest").put("assetName","light")
+                .put("packId","car").put("resourceVersion","v1").putArray("dependencies");
+        var maps=light.putArray("lightmaps");
+        for(int i=0;i<6;i++) {
+            names.add("map"+i);
+            rows.addObject().put("key","texture/"+i).put("kind","Texture").put("assetName","Map"+i)
+                    .put("packId","car").put("resourceVersion","v1").putArray("dependencies");
+            maps.addObject().put("localIndex",i).put("colorKey","texture/"+i);
+        }
+        var instance=light.putArray("instances").addObject().put("instanceId","one").put("resourceKey","model/1").put("resourceVersion","1");
+        instance.set("placement",light.remove("placement"));
+        instance.set("renderers",light.remove("renderers"));
+        var files=new ArrayList<ArtResourceManifestVerifier.FileSpec>();
+        files.add(new ArtResourceManifestVerifier.FileSpec("car.bundle",10,"a".repeat(64)));
+        var data=json.createObjectNode().put("manifest.json","e30=");
+        for (var row:Map.of("ArtPackManifest.json",packs,"ArtResourceCatalog.json",catalog,"lighting.json",light).entrySet()) {
+            var raw=json.writeValueAsBytes(row.getValue());
+            data.put(row.getKey(),Base64.getEncoder().encodeToString(raw));
+            files.add(new ArtResourceManifestVerifier.FileSpec(row.getKey(),raw.length,ArtResourceManifestVerifier.sha256(raw)));
+        }
+        var entry=Map.of("assetName","light","packagePath","car.bundle","packManifestPath","ArtPackManifest.json",
+                "catalogPath","ArtResourceCatalog.json","lightingManifestPath","lighting.json");
+        var main=new ArtResourceManifestVerifier.Verified("1","a".repeat(64),"b".repeat(64),"test","LIGHTING",entry,
+                files,10,"WebGL",ArtResourceManifestVerifier.LIGHTING);
+        var metadata=new LightingMetadata(data);
+        assertEquals(1,metadata.packages(main).size());
+        closure.verify("resources/frozen/",main,null,null,metadata);
+        org.mockito.Mockito.verify(store).verifyUnityHeader("resources/frozen/","car.bundle");
+        org.mockito.Mockito.verify(store,never()).readManifest(anyString(),anyString());
+    }
+
+    @Test void lightingPackRequiresExactAssetsEvenWhenGrouped() throws Exception {
+        var pack=packs.path("packs").get(0);
+        var records=new HashMap<String,JsonNode>();
+        catalog.path("resources").forEach(row->records.put(row.path("key").asText(),row));
+        var index=Map.of("car",pack);
+        ArtResourceClosureVerifier.verifyLightingPacks(index,records);
+        var names=(ArrayNode)pack.get("assetNames");
+        names.add("unlisted");
+        assertThrows(ServiceException.class,()->ArtResourceClosureVerifier.verifyLightingPacks(index,records));
+        names.remove(2);
+        names.remove(1);
+        assertThrows(ServiceException.class,()->ArtResourceClosureVerifier.verifyLightingPacks(index,records));
+        names.add("LIGHTMAP");
+        ArtResourceClosureVerifier.verifyLightingPacks(index,records);
+        names.add("lightmap");
+        assertThrows(ServiceException.class,()->ArtResourceClosureVerifier.verifyLightingPacks(index,records));
+        names.remove(2);
+        ((ArrayNode)pack.get("dependencies")).add("external");
+        assertThrows(ServiceException.class,()->ArtResourceClosureVerifier.verifyLightingPacks(index,records));
+    }
+
     void verify(JsonNode binding)throws Exception{
         when(store.readManifest("resources/frozen/","packs.json")).thenReturn(json.writeValueAsBytes(packs));when(store.readManifest("resources/frozen/","catalog.json")).thenReturn(json.writeValueAsBytes(catalog));when(store.readManifest("resources/frozen/","lighting.json")).thenReturn(json.writeValueAsBytes(light));
         Map<String,String> entry=new HashMap<>(Map.of("packagePath","car.bundle","assetName","car","nativeManifestPath","native","catalogPath","catalog.json","packManifestPath","packs.json"));if(lighting)entry.put("lightingManifestPath","lighting.json");

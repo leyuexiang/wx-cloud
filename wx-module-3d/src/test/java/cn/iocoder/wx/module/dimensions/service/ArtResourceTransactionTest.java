@@ -98,15 +98,63 @@ class ArtResourceTransactionTest {
         assertThrows(ServiceException.class,()->LightingSourceVerifier.singleVersion(snapshot,store,verifier,"model/23"));
     }
 
+    @Test void onlyPhysicalLightingPacksAreFrozenAndMetadataIsPinned() throws Exception {
+        var request=json.createObjectNode().put("operationId",UUID.randomUUID().toString())
+                .put("operationType","CREATE").put("resourceScope","GLOBAL_SYSTEM");
+        request.putObject("metadata").put("resourceName","light").put("resourceType","LIGHTING").put("assetName","light");
+        operation=resources.create(request);
+        var plan=json.createObjectNode();
+        var data=plan.putObject("lightingMetadata");
+        var main=json.createObjectNode().put("schemaVersion","wx.art-resource.v1").put("platform","WebGL")
+                .put("resourceId",operation.get("resourceId").toString()).put("appCompatibility","test")
+                .put("contentFormat",ArtResourceManifestVerifier.LIGHTING);
+        main.putObject("entry").put("kind","LIGHTING").put("assetName","light").put("packagePath","light.ab")
+                .put("packManifestPath","ArtPackManifest.json").put("catalogPath","ArtResourceCatalog.json")
+                .put("lightingManifestPath","lighting.json");
+        var files=main.putArray("files");
+        for (var name:List.of("ArtResourceCatalog.json","ArtPackManifest.json","lighting.json")) {
+            var raw="{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            data.put(name,Base64.getEncoder().encodeToString(raw));
+            files.addObject().put("path",name).put("size","2").put("sha256",ArtResourceManifestVerifier.sha256(raw));
+        }
+        var pack=files.addObject().put("path","light.ab").put("size","10").put("sha256","a".repeat(64));
+        plan.putArray("files").add(pack.deepCopy().put("size",10));
+        main.put("contentHash",verifier.canonicalHash(main));
+        var raw=json.writeValueAsBytes(main);
+        data.put("manifest.json",Base64.getEncoder().encodeToString(raw));
+        var targets=(List<?>)tx.uploadTargets(op(),plan).get("targets");
+        assertEquals(1,targets.size());
+        var changed=plan.deepCopy();
+        ((ObjectNode)changed.get("lightingMetadata")).put("lighting.json","W10=");
+        assertThrows(ServiceException.class,()->tx.uploadTargets(op(),changed));
+        assertThrows(ServiceException.class,()->new LightingMetadata(changed.get("lightingMetadata")).packages(
+                verifier.verify(raw,operation.get("resourceId").toString(),ArtResourceManifestVerifier.sha256(raw),"manifest.json")));
+        var body=json.createObjectNode().put("manifestPath","manifest.json").put("manifestSha256",ArtResourceManifestVerifier.sha256(raw))
+                .put("contentHash",main.path("contentHash").asText()).put("platform","WebGL")
+                .put("contentFormat",ArtResourceManifestVerifier.LIGHTING).put("appCompatibility","test");
+        assertEquals("COMMITTED",tx.commit(op(),body).get("status"));
+        assertEquals("COMMITTED",tx.commit(op(),body).get("status"));
+        verify(store).freeze(anyString(),anyString(),argThat(rows->rows.size()==1 && rows.get(0).path().equals("light.ab")));
+        verify(store,never()).readManifest(anyString(),anyString());
+        var reader=new ArtResourceObjectStore();
+        ReflectionTestUtils.setField(reader,"json",json);
+        ReflectionTestUtils.setField(reader,"jdbc",db);
+        var prefix=db.queryForObject("SELECT storage_prefix FROM wx_3d_resource WHERE current_operation_id=?",String.class,op());
+        assertArrayEquals(raw,reader.lighting(prefix).read("manifest.json"));
+        assertThrows(ServiceException.class,()->reader.lighting(prefix.replace("/frozen/","/frozen/bad")));
+    }
+
     @Test void lightingLeaseReplayAndExpiry() throws Exception {
         var request=json.createObjectNode().put("operationId",UUID.randomUUID().toString())
                 .put("operationType","CREATE").put("resourceScope","GLOBAL_SYSTEM");
         request.putObject("metadata").put("resourceName","light").put("resourceType","LIGHTING").put("assetName","light");
         operation=resources.create(request);
-        prepare(operation);
+        // 旧文件模式不应获得任何上传地址。以下构造调度中的任务，仅检查租约到期和重放行为。
+        assertThrows(ServiceException.class,()->prepare(operation));
         ((ObjectNode)commit).put("contentFormat",ArtResourceManifestVerifier.LIGHTING);
-        var state=(ObjectNode)json.readTree(db.queryForObject(
-                "SELECT candidate_descriptor FROM wx_3d_resource_operation WHERE id=?",String.class,op()));
+        assertNull(db.queryForObject("SELECT candidate_descriptor FROM wx_3d_resource_operation WHERE id=?",String.class,op()));
+        var state=json.createObjectNode();
+        state.putArray("filePlan");
         state.set("commit",commit);
         long lease=Instant.now().getEpochSecond()+300;
         state.put("leaseUntil",lease);
@@ -115,9 +163,9 @@ class ArtResourceTransactionTest {
         verify(store,never()).readManifest(anyString(),anyString());
         state.put("leaseUntil",0);
         db.update("UPDATE wx_3d_resource_operation SET candidate_descriptor=? WHERE id=?",state.toString(),op());
-        // 租约到期后重新读取清单，此处故意使用不匹配的模型清单。
+        // 租约到期后拒绝缺少内联清单的光照提交，不回退到对象存储中的散文件。
         assertThrows(ServiceException.class,()->tx.commit(op(),commit));
-        verify(store).readManifest(anyString(),anyString());
+        verify(store,never()).readManifest(anyString(),anyString());
         db.update("UPDATE wx_3d_resource_operation SET expires_at='2020-01-01 00:00:00' WHERE id=?",op());
         assertEquals("EXPIRED",resources.operation(op()).get("status"));
         db.update("UPDATE wx_3d_resource_operation SET status='VERIFYING' WHERE id=?",op());
