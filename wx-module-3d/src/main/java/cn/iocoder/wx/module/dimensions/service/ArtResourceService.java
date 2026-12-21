@@ -252,6 +252,8 @@ public class ArtResourceService {
                 !main.platform().equals(snapshot.path("platform").asText()) ||
                 !main.compatibility().equals(snapshot.path("app_compatibility").asText()))
             throw ServiceException.of(CHECKSUM_MISMATCH);
+        var light = ArtResourceClosureVerifier.inspectLighting(main, metadata, verifier).light();
+        LightingProfiles.verifyProof(snapshot, "scene-lighting/" + light.path("sceneId").asText(), LightingProfiles.sidecar(light));
         return main;
     }
 

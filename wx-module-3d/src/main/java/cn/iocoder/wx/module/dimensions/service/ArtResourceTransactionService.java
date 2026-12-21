@@ -26,6 +26,7 @@ public class ArtResourceTransactionService {
     @Resource private ArtSharedArtifactStore shared;
     @Resource private ArtResourceManifestVerifier verifier;
     @Resource private ArtResourceClosureVerifier closure;
+    @Resource private LightingProfiles lightingProfiles = new LightingProfiles();
     @Resource private ArtResourcePackageService packages;
     @Resource private ObjectMapper json;
     @Resource private PlatformTransactionManager transactions;
@@ -45,7 +46,7 @@ public class ArtResourceTransactionService {
         boolean inline=body!=null && body.has(LightingMetadata.FIELD);
         exact(body, inline ? Set.of("files",LightingMetadata.FIELD) :
                 declaresSharedPackage ? Set.of("files","sharedPackagePath") : Set.of("files"));
-        if (inline) new LightingMetadata(body.get(LightingMetadata.FIELD));
+        if (inline) LightingMetadata.requirePlanSize(body);
         JsonNode rows=body.get("files");
         if(!rows.isArray()||rows.isEmpty()||rows.size()>4096)bad();
         TreeMap<String,JsonNode> sorted=new TreeMap<>();long total=0;
@@ -58,6 +59,8 @@ public class ArtResourceTransactionService {
             total+=size;if(total>ArtResourceManifestVerifier.MAX_CLOSURE_BYTES+ArtResourceManifestVerifier.MAX_MANIFEST_BYTES)bad();
         }
         ArrayNode plan=json.createArrayNode();sorted.values().forEach(plan::add);
+        // 在进入短事务前验证元数据与物理包一一对应，避免借用其他资源的操作签发地址。
+        var delivery = inline ? inspectUploadPlan(body.get(LightingMetadata.FIELD), sorted) : null;
         String sharedPath = declaresSharedPackage ? text(body,"sharedPackagePath",512) : null;
         String prefix=tx(()->{
             var op=operation(operation,actor,true);live(op);
@@ -68,7 +71,8 @@ public class ArtResourceTransactionService {
                 throw ServiceException.of(INVALID_CLOSURE);
             if(!Set.of("CREATE","REPLACE").contains(op.get("operation_type"))||!Set.of("UPLOADING","FAILED").contains(op.get("status")))throw ServiceException.of(INVALID_OPERATION_STATE);
             ObjectNode state=state(op);
-            if (inline && (!"GLOBAL_SYSTEM".equals(op.get("resource_scope")) || state.has("unityProjectKey")))
+            if (inline && (!"GLOBAL_SYSTEM".equals(op.get("resource_scope")) || state.has("unityProjectKey")
+                    || !delivery.main().resourceId().equals(op.get("resource_id").toString())))
                 throw ServiceException.of(INVALID_OPERATION_STATE);
             if (state.has("filePlan") && !Objects.equals(state.get(LightingMetadata.FIELD),body.get(LightingMetadata.FIELD)))
                 throw ServiceException.of(IDEMPOTENCY_CONFLICT);
@@ -102,6 +106,22 @@ public class ArtResourceTransactionService {
         }
         return Map.of("operationId",operation,"expiresAt",Instant.now().plusSeconds(300).toString(),"targets",targets);
     }
+    private ArtResourceClosureVerifier.LightingFiles inspectUploadPlan(JsonNode data, Map<String, JsonNode> declared) {
+        var metadata = new LightingMetadata(data);
+        byte[] bytes = metadata.read(LightingMetadata.MAIN);
+        var main = verifier.verify(bytes, verifier.parse(bytes).path("resourceId").textValue(),
+                ArtResourceManifestVerifier.sha256(bytes));
+        var delivery = ArtResourceClosureVerifier.inspectLighting(main, metadata, verifier);
+        lightingProfiles.requireUpload(main.platform(), delivery.light());
+        if (declared.size() != delivery.files().size()) throw ServiceException.of(INVALID_CLOSURE);
+        for (var file : delivery.files()) {
+            var row = declared.get(file.path());
+            if (row == null || file.size() != row.path("size").longValue() || !file.sha256().equals(row.path("sha256").textValue()))
+                throw ServiceException.of(INVALID_CLOSURE);
+        }
+        return delivery;
+    }
+
     public Map<String,Object> commit(String operation,JsonNode body){
         var actor=access.actor();
         // 绑定候选载荷后才释放锁做IO；重复VERIFYING请求只返回进度。
@@ -173,6 +193,8 @@ public class ArtResourceTransactionService {
             throw ServiceException.of(CHECKSUM_MISMATCH);
         if(!checked.contentHash().equals(request.get("contentHash").asText())||!checked.compatibility().equals(request.get("appCompatibility").asText()))throw ServiceException.of(CHECKSUM_MISMATCH);
         Map<String,ArtResourceManifestVerifier.FileSpec> expected=new TreeMap<>();
+        JsonNode light = lighting ? verifier.parse(metadata.read("lighting.json")) : null;
+        if (lighting) lightingProfiles.requireUpload(checked.platform(), light);
         (lighting?metadata.packages(checked):checked.files()).forEach(file->expected.put(file.path(),file));
         if (!lighting) expected.put(path,new ArtResourceManifestVerifier.FileSpec(path,bytes.length,checked.manifestSha256()));
         if(state.get("filePlan").size()!=expected.size())throw ServiceException.of(INVALID_CLOSURE);
@@ -206,7 +228,9 @@ public class ArtResourceTransactionService {
         if (lighting) closure.verify(frozen,checked,null,null,metadata);
         else if (state.has("unityProjectKey")) closure.verify(frozen, checked, state, shared);
         else closure.verify(frozen, checked);
-        Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format",checked.format());pointer.put("platform",checked.platform());pointer.put("app_compatibility",checked.compatibility());pointer.put("shared_package_id",shared==null?null:shared.id());pointer.put("shared_package_path",sharedPath);pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());return pointer;
+        Map<String,Object> pointer=new HashMap<>();pointer.put("storage_prefix",frozen);pointer.put("manifest_path",path);pointer.put("manifest_sha256",checked.manifestSha256());pointer.put("content_hash",checked.contentHash());pointer.put("content_format",checked.format());pointer.put("platform",checked.platform());pointer.put("app_compatibility",checked.compatibility());pointer.put("shared_package_id",shared==null?null:shared.id());pointer.put("shared_package_path",sharedPath);pointer.put("content_state","READY");pointer.put("del_flag","0");pointer.put("kind",checked.kind());
+        if (lighting) pointer.put("lightingProfile", LightingProfiles.proof(light));
+        return pointer;
     }
     private Map<String,Object> restore(Map<String,Object> op,ObjectNode state,ArtResourceAccess.Actor actor){
         var rows=jdbc.queryForList("SELECT before_snapshot,after_snapshot,operation_type FROM wx_3d_resource_operation WHERE id=? AND resource_id=? AND status='COMMITTED' AND "+VISIBLE,text(state,"snapshotOperationId"),op.get("resource_id"),Long.toString(actor.tenant()));
@@ -252,7 +276,9 @@ public class ArtResourceTransactionService {
                 .put("unityPrefabGuid",resource.path("unity_prefab_guid").asText());
         if (metadata==null) closure.verify(prefix,checked,binding,shared);
         else closure.verify(prefix,checked,binding,shared,metadata);
-        Map<String,Object> result=new HashMap<>();for(String key:POINTER)result.put(key,resource.hasNonNull(key)?resource.path(key).asText():null);result.put("del_flag","0");result.put("directories",snapshot.path("directories"));return result;
+        Map<String,Object> result=new HashMap<>();for(String key:POINTER)result.put(key,resource.hasNonNull(key)?resource.path(key).asText():null);result.put("del_flag","0");result.put("directories",snapshot.path("directories"));
+        if (metadata != null) result.put("lightingProfile", LightingProfiles.proof(verifier.parse(metadata.read("lighting.json"))));
+        return result;
     }
     private boolean finish(String operation,ArtResourceAccess.Actor actor,Map<String,Object> reserved,Map<String,Object> pointer){
         var resourceRows=jdbc.queryForList("SELECT * FROM wx_3d_resource WHERE id=? AND "+VISIBLE+" FOR UPDATE",reserved.get("resource_id"),Long.toString(actor.tenant()));
@@ -302,7 +328,7 @@ public class ArtResourceTransactionService {
             if(type.equals("RESTORE")&&pointer.get("directories") instanceof JsonNode directories)for(String table:DIRECTORIES)for(JsonNode row:directories.path(table))
                 jdbc.update("UPDATE "+table+" SET del_flag=?,status=? WHERE id=? AND resource_id=? AND tenant_id=?",row.path("del_flag").asText(),row.path("status").asText(),row.path("id").asText(),resource.get("id"),resource.get("tenant_id"));
         }
-        writeReceipt(resource.get("id"),operation,revision+1,before);
+        writeReceipt(resource.get("id"),operation,revision+1,before,(JsonNode)pointer.get("lightingProfile"));
         if (pointer.get("binding") instanceof Map<?,?> binding) {
             @SuppressWarnings("unchecked") Map<String,Object> previousBinding = (Map<String,Object>) binding;
             shared.restoreBinding(resource.get("id").toString(), revision + 1, previousBinding);
@@ -506,10 +532,16 @@ public class ArtResourceTransactionService {
     }
 
     private void writeReceipt(Object resourceId,String operation,long revision,ObjectNode before) {
-        var after=jdbc.queryForMap("SELECT * FROM wx_3d_resource WHERE id=?",resourceId);
+        writeReceipt(resourceId,operation,revision,before,null);
+    }
+
+    private void writeReceipt(Object resourceId,String operation,long revision,ObjectNode before,JsonNode profile) {
+        var after = snapshot(jdbc.queryForMap("SELECT * FROM wx_3d_resource WHERE id=?",resourceId));
+        // 证明只与提交操作绑定，不增加可变资源表字段，后续保存场景不需在事务中读对象存储。
+        if (profile != null) ((ObjectNode)after.get("resource")).set("lightingProfile", profile);
         // 快照和成功回执与当前指针同事务，响应丢失后重读操作即可。
         jdbc.update("UPDATE wx_3d_resource_operation SET status='COMMITTED',committed_revision=?,before_snapshot=?,after_snapshot=?,error_code=NULL WHERE id=?",
-                revision,write(before),write(snapshot(after)),operation);
+                revision,write(before),write(after),operation);
     }
     private ObjectNode snapshot(Map<String,Object> resource){
         ObjectNode root=json.createObjectNode(),entry=json.createObjectNode(),dirs=json.createObjectNode();

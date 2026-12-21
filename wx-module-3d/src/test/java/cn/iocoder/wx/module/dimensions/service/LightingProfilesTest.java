@@ -36,6 +36,38 @@ class LightingProfilesTest {
         assertThrows(ServiceException.class,()->profiles.require(invalid,null));
     }
 
+    /** 即使桌面没有任何配置，网页也只公告和接收明确验收过的完整组合。 */
+    @Test void independentWebProfilesDoNotInferCoexistenceOrDesktop() {
+        var manifests = json.createObjectNode();
+        var both = profile(false);
+        both.withArray("requiredCapabilities").add("light-probes").add("reflection-probes");
+        manifests.set("WebGL", both);
+        profiles.web = "baked-color+light-probes@local,baked-color+reflection-probes@local";
+        assertThrows(ServiceException.class, () -> profiles.require(manifests, null));
+        profiles.web += ",baked-color+light-probes+reflection-probes@local";
+        profiles.require(manifests, null);
+        assertThrows(ServiceException.class, () -> profiles.require(manifests, json.valueToTree(0)));
+        assertEquals(1, profiles.advertised().size());
+        var service = new ArtResourceBatchService();
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "access", org.mockito.Mockito.mock(ArtResourceAccess.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "enabled", true);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "lightingProfiles", profiles);
+        var lighting = service.capabilities().path("lighting");
+        assertEquals(1, lighting.path("supportedProfiles").size());
+        var web = lighting.path("platformProfiles").path("WebGL");
+        assertEquals(4, web.size());
+        assertEquals(both.path("requiredCapabilities"), web.get(3).path("requiredCapabilities"));
+        manifests.set("StandaloneWindows64", both);
+        assertThrows(ServiceException.class, () -> profiles.require(manifests, null));
+        manifests.remove("WebGL");
+        assertThrows(ServiceException.class, () -> profiles.require(manifests, null));
+        profiles.web = "";
+        manifests.removeAll().set("WebGL", both);
+        assertFalse(profiles.declared(manifests).local());
+        assertThrows(ServiceException.class, () -> profiles.require(manifests, null));
+        assertEquals(1, service.capabilities().path("lighting").path("platformProfiles").path("WebGL").size());
+    }
+
     @Test void anchorAndRotationHaveIndependentGates() {
         assertEquals(List.of(),profiles.advertised().get(0).geoHeadingDegrees());
         profiles.rotated=true;

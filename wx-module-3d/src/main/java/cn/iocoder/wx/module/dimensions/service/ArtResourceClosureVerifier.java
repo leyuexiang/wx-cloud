@@ -29,34 +29,84 @@ public class ArtResourceClosureVerifier {
 
     void verify(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode binding,
                 ArtResourcePackageService.SharedPackage sharedPackage, LightingMetadata metadata) {
-        Map<String,ArtResourceManifestVerifier.FileSpec> files=new HashMap<>();
-        verified.files().forEach(file->files.put(file.path(),file));
         boolean independent = ArtResourceManifestVerifier.LIGHTING.equals(verified.format());
-        if (independent != (metadata!=null)) fail();
-        java.util.function.Function<String,byte[]> read = metadata==null ? path->store.readManifest(prefix,path) : metadata::read;
-        JsonNode packs=manifest.parse(read.apply(verified.entry().get("packManifestPath")));
-        JsonNode catalog=manifest.parse(read.apply(verified.entry().get("catalogPath")));
+        if (independent != (metadata != null)) fail();
+        if (independent) {
+            if (sharedPackage != null || binding != null) fail();
+            var delivery = inspectLighting(verified, metadata, manifest);
+            for (var file : delivery.files()) store.verifyUnityHeader(prefix, file.path());
+            return;
+        }
+        var packs = manifest.parse(store.readManifest(prefix, verified.entry().get("packManifestPath")));
+        var catalog = manifest.parse(store.readManifest(prefix, verified.entry().get("catalogPath")));
+        var checked = inspectIndex(verified, packs, catalog);
+        var resources = checked.resources();
+        var owner = checked.owner();
+        store.verifyUnityHeader(prefix, verified.entry().get("nativeManifestPath"));
+        for (var file : checked.paths()) {
+            if (sharedPackage != null && file.equals(verified.entry().get("packagePath"))) {
+                var declared = checked.files().get(file);
+                if (declared.size() != sharedPackage.size() || !declared.sha256().equals(sharedPackage.sha256())) fail();
+                store.verifyUnityHeader(sharedPackage.prefix(),sharedPackage.objectPath());
+            } else store.verifyUnityHeader(prefix,file);
+        }
+        if (owner == null || !text(owner, "kind").equalsIgnoreCase(verified.kind().equals("COMPOSITION") ? "Model" : verified.kind())) fail();
+        if (binding != null) verifyUnityBinding(verified, owner, binding);
+        if (sharedPackage != null && (verified.entry().containsKey("lightingManifestPath") || resources.size() != 1)) fail();
+        if ("SCENE".equals(verified.kind())) {
+            verifyScene(prefix, verified, owner, checked.packs(), resources, checked.paths(), checked.files());
+            return;
+        }
+        if (verified.entry().containsKey("lightingManifestPath")) {
+            JsonNode light = manifest.parse(store.readManifest(prefix, verified.entry().get("lightingManifestPath")));
+            lighting(light, owner, resources);
+        } else if (resources.values().stream().anyMatch(row -> text(row, "kind").equalsIgnoreCase("Lighting"))) fail();
+    }
+
+    record LightingFiles(ArtResourceManifestVerifier.Verified main, JsonNode light,
+                         List<ArtResourceManifestVerifier.FileSpec> files) {}
+
+    /** 只根据冻结清单核对全部文件和能力。签发上传地址时尚无物理对象，提交时另外回读原生包头。 */
+    static LightingFiles inspectLighting(ArtResourceManifestVerifier.Verified main, LightingMetadata metadata,
+                                         ArtResourceManifestVerifier parser) {
+        var physical = metadata.packages(main);
+        var packs = parser.parse(metadata.read(main.entry().get("packManifestPath")));
+        var catalog = parser.parse(metadata.read(main.entry().get("catalogPath")));
+        var checked = inspectIndex(main, packs, catalog);
+        var owner = checked.owner();
+        if (owner == null || !"LightingManifest".equals(text(owner, "kind"))
+                || !text(packs, "projectId").equals(text(catalog, "projectId"))) fail();
+        var paths = checked.paths();
+        if (paths.size() != physical.size() || !physical.stream().allMatch(file -> paths.contains(file.path()))) fail();
+        verifyLightingPacks(checked.packs(), checked.resources());
+        byte[] raw = metadata.read(main.entry().get("lightingManifestPath"));
+        JsonNode light = parser.parse(raw);
+        if (light.has("bakeId") && (!"WebGL".equals(main.platform())
+                || !("sha256:" + ArtResourceManifestVerifier.sha256(raw)).equals(text(owner, "sourceSha256")))) fail();
+        verifyLighting(light, owner, checked.resources(), checked.packs().keySet());
+        return new LightingFiles(main, light, physical);
+    }
+
+    private record Index(Map<String, ArtResourceManifestVerifier.FileSpec> files, Map<String, JsonNode> packs,
+                         Map<String, JsonNode> resources, Set<String> paths, JsonNode owner) {}
+
+    private static Index inspectIndex(ArtResourceManifestVerifier.Verified verified, JsonNode packs, JsonNode catalog) {
+        Map<String, ArtResourceManifestVerifier.FileSpec> files = new HashMap<>();
+        verified.files().forEach(file -> files.put(file.path(), file));
+        boolean independent = ArtResourceManifestVerifier.LIGHTING.equals(verified.format());
         version(packs);version(catalog);
         if(!verified.platform().equals(text(packs,"platform")) || !verified.platform().equals(text(catalog,"platform"))) fail();
         Map<String,JsonNode> packIndex=index(packs.get("packs"),"packId");
         Map<String,JsonNode> resources=index(catalog.get("resources"),"key");
         Map<String,Set<String>> packDependencies=new HashMap<>();
         Set<String> paths=new HashSet<>();
-        if (!independent) store.verifyUnityHeader(prefix,verified.entry().get("nativeManifestPath"));
         for(JsonNode pack:packIndex.values()){
             String file=text(pack,"file");var actual=files.get(file);
             if(actual==null || !paths.add(file) || !hash(text(pack,"sha256")).equals(actual.sha256())
-                || !pack.path("size").isIntegralNumber() || pack.path("size").asLong()!=actual.size()
+                || !pack.path("size").isIntegralNumber() || !pack.path("size").canConvertToLong() || pack.path("size").asLong()!=actual.size()
                 || !text(pack,"unityHash").matches("[0-9a-fA-F]{32}") || !verified.platform().equals(text(pack,"platform")))fail();
             strings(pack.get("assetNames"));
             packDependencies.put(text(pack,"packId"),strings(pack.get("dependencies")));
-            if (sharedPackage != null && file.equals(verified.entry().get("packagePath"))) {
-                var declared = files.get(file);
-                if (declared.size() != sharedPackage.size() || !declared.sha256().equals(sharedPackage.sha256())) fail();
-                store.verifyUnityHeader(sharedPackage.prefix(),sharedPackage.objectPath());
-            } else {
-                store.verifyUnityHeader(prefix,file);
-            }
         }
         // Unity 资源目录保存的是所属包的原生传递依赖，不能按业务资源键再次建图。
         // 包依赖只解析一次，同包多个模型复用同一集合；循环与悬空仍由包图校验拒绝。
@@ -72,32 +122,7 @@ public class ArtResourceClosureVerifier {
                 if(owner!=null)fail();owner=resource;
             }
         }
-        if (independent) {
-            // 光照目录只投影光照文本及其引用的纹理，不允许借额外文件绕过包闭包授权。
-            if (owner == null || !"LightingManifest".equals(text(owner,"kind")) || sharedPackage != null
-                    || binding != null || !text(packs,"projectId").equals(text(catalog,"projectId"))) fail();
-            for (String field : List.of("catalogPath","packManifestPath","lightingManifestPath"))
-                if (!paths.add(verified.entry().get(field))) fail();
-            if (!paths.equals(files.keySet())) fail();
-            if (files.get(verified.entry().get("lightingManifestPath")).size()>1_048_576) fail();
-            verifyLightingPacks(packIndex,resources);
-            JsonNode light = manifest.parse(metadata.read(verified.entry().get("lightingManifestPath")));
-            verifyLighting(light, owner, resources, packIndex.keySet());
-            return;
-        }
-        if(owner==null || !text(owner,"kind").equalsIgnoreCase(verified.kind().equals("COMPOSITION")?"Model":verified.kind()))fail();
-        // 先核对模型绑定和共享包边界，原生场景继续走独立的完整闭包校验。
-        if (binding != null) verifyUnityBinding(verified, owner, binding);
-        // 共享包的模型入口只登记预制体。原有烘焙资源合同独立保留。
-        if (sharedPackage != null && (verified.entry().containsKey("lightingManifestPath") || resources.size() != 1)) fail();
-        if ("SCENE".equals(verified.kind())) {
-            verifyScene(prefix, verified, owner, packIndex, resources, paths, files);
-            return;
-        }
-        if(verified.entry().containsKey("lightingManifestPath")){
-            JsonNode light=manifest.parse(store.readManifest(prefix,verified.entry().get("lightingManifestPath")));
-            lighting(light,owner,resources);
-        }else if(resources.values().stream().anyMatch(row->text(row,"kind").equalsIgnoreCase("Lighting")))fail();
+        return new Index(files, packIndex, resources, paths, owner);
     }
 
     /** 包名与目录一一核对。原生包会把路径改为小写，不能借大小写差异重复声明同一资产。 */
@@ -130,7 +155,17 @@ public class ArtResourceClosureVerifier {
             texture(map,"directionalKey",profile.has("directional"),resources,used,selected);
             texture(map,"shadowMaskKey",profile.has("shadow-mask"),resources,used,selected);
         }
-        if (!LightingProfiles.BASE.equals(profile)) verifyExtensions(light,profile,resources,used,selected);
+        if (!LightingProfiles.BASE.equals(profile)) {
+            verifyExtensions(light,profile,resources,used,selected);
+            // 原生光照资产单独分包，与绑定文本、颜色图和反射立方体逐项核对归属。
+            if (profile.has("light-probes")) {
+                String key = text(light, "lightProbesKey");
+                var probes = resources.get(key);
+                if (!key.equals("lighting-probes/" + text(light, "sceneId")) || probes == null
+                        || !"LightProbes".equals(text(probes, "kind")) || !used.add(key)) fail();
+                selected.add(text(probes, "packId"));
+            }
+        }
         if (!used.equals(resources.keySet()) || !selected.equals(packs)) fail();
         var instances=index(light.get("instances"),"instanceId");
         // 独立光照在上传提交时即核对业务播放器容量，重复摆放只消耗一个模型名额。
@@ -156,6 +191,10 @@ public class ArtResourceClosureVerifier {
                 numbers(scale,4,true);
             }
         }
+        if (profile.has("light-probes") || profile.has("reflection-probes"))
+            LightingProbeDelivery.check(light, owner, resources);
+        else if (resources.values().stream().anyMatch(row -> row.has("sourceSha256") || row.has("bakeId")
+                || row.has("textureDimension") || row.has("cubemapResolution"))) fail();
     }
 
     private void verifyScene(String prefix, ArtResourceManifestVerifier.Verified verified, JsonNode owner,

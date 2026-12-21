@@ -69,6 +69,33 @@ class ArtResourceBindingManifestTest {
             for (var value : result.values()) Files.write(destination.resolve(value.manifest().resourceId() + ".json"), value.bytes());
         }
     }
+    @Test void reproduceFrozenWebLightingModelManifests() throws Exception {
+        String modelDirectory = System.getProperty("lighting.legacyModels");
+        String directoryFile = System.getProperty("lighting.legacyCatalog");
+        org.junit.jupiter.api.Assumptions.assumeTrue(modelDirectory != null && directoryFile != null);
+        var catalog = json.readTree(Files.readAllBytes(Path.of(directoryFile)));
+        var ids = new TreeMap<String,String>();
+        catalog.fields().forEachRemaining(entry -> {
+            if (entry.getKey().startsWith("model/")) ids.put(entry.getKey(),entry.getValue().path("resourceId").textValue());
+        });
+        var actual = create(Path.of(modelDirectory), ids);
+        assertEquals(ids.keySet(), actual.keySet());
+        for (var item : actual.entrySet()) {
+            var pinned = catalog.path(item.getKey());
+            var manifest = item.getValue().manifest();
+            assertEquals(pinned.path("contentHash").asText(),manifest.contentHash());
+            assertEquals(pinned.path("manifestSha256").asText(),manifest.manifestSha256());
+        }
+        String output = System.getProperty("lighting.runtimeOutput");
+        if (output != null) {
+            var folder = Path.of(output).toAbsolutePath().normalize();
+            assertTrue(folder.startsWith(Path.of("D:/UnityProject/jtyf-dts-webgpu/artifacts/Builds/latest/acceptance")));
+            Files.createDirectory(folder);
+            for (var item : actual.values())
+                Files.write(folder.resolve(item.manifest().resourceId() + ".json"),item.bytes());
+        }
+    }
+
     @Test void actualSceneAndModelShareDependencyWithoutSharingResourceIdentity() throws Exception {
         String value = System.getProperty("bar.scene.root"); org.junit.jupiter.api.Assumptions.assumeTrue(value != null);
         Path root = Path.of(value);

@@ -150,6 +150,8 @@ public class ScenePublicationFileService {
         if (ArtResourceManifestVerifier.LIGHTING.equals(snapshot.path("content_format").asText())) {
             var metadata=store.lighting(prefix);
             var main=resources.verifiedLighting(snapshot,metadata);
+            if (snapshot.has("lightingProfile") && !snapshot.path("lightingProfile").path("resourceKey").asText()
+                    .equals(row.get("resource_key"))) throw invalid();
             files=metadata.packages(main);
             if (path.equals(manifest)) {
                 inline=metadata.response();

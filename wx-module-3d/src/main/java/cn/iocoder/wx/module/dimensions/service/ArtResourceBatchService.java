@@ -577,8 +577,9 @@ public class ArtResourceBatchService {
         // 模型批次和光照单资源共同组成工作台发布能力，旧整景仍由原开关独立管理。
         if (enabled) {
             formats.add(ArtResourceManifestVerifier.LIGHTING);
-            value.putObject("lighting").put("singlePlatform",true).put("inlineMetadata",true)
-                    .set("supportedProfiles",JSON.valueToTree(lightingProfiles.advertised()));
+            var lighting = value.putObject("lighting").put("singlePlatform", true).put("inlineMetadata", true);
+            lighting.set("supportedProfiles", JSON.valueToTree(lightingProfiles.advertised()));
+            lighting.putObject("platformProfiles").set("WebGL", JSON.valueToTree(lightingProfiles.advertisedWeb()));
         }
         if (enabled && bakedSceneEnabled) formats.add(ArtResourceArtifactSetVerifier.BAKED_SCENE_FORMAT);
         return value;

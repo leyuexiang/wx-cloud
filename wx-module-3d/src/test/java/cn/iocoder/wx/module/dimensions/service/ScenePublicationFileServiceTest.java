@@ -118,10 +118,7 @@ class ScenePublicationFileServiceTest {
                 .put("lightingManifestPath","lighting.json");
         var data=json.createObjectNode();
         var files=main.putArray("files");
-        for(String key:List.of("ArtResourceCatalog.json","ArtPackManifest.json","lighting.json")) {
-            data.put(key,"e30=");
-            files.addObject().put("path",key).put("size","2").put("sha256",ArtResourceManifestVerifier.sha256(json.writeValueAsBytes(json.createObjectNode())));
-        }
+        ArtContractFixtures.basicLighting(data, files, "textures");
         files.addObject().put("path","textures").put("size","10").put("sha256","a".repeat(64));
         String hash=new ArtResourceManifestVerifier().canonicalHash(main);
         byte[] raw=json.writeValueAsBytes(main.put("contentHash",hash));
@@ -137,6 +134,56 @@ class ScenePublicationFileServiceTest {
         assertEquals(data,json.readTree(signed.get("lightingMetadata")));
         verify(signer).signUntil("resources/old/","textures",grant.expiresAt());
         assertThrows(ServiceException.class,()->service.file("ticket","light","lighting.json"));
+        verifyNoMoreInteractions(signer);
+    }
+
+    @Test void frozenProbeRevisionCanRenewOnlyItsOwnKeyAndPackages() throws Exception {
+        var json = new ObjectMapper();
+        var inline = json.createObjectNode();
+        for (String name : LightingMetadata.NAMES) {
+            try (var input = getClass().getResourceAsStream("/lighting/probes/" + name)) {
+                inline.put(name, Base64.getEncoder().encodeToString(Objects.requireNonNull(input).readAllBytes()));
+            }
+        }
+        var data = new LightingMetadata(inline);
+        var main = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(data.read("manifest.json"));
+        main.put("resourceId", "21");
+        String hash = new ArtResourceManifestVerifier().canonicalHash(main);
+        byte[] raw = json.writeValueAsBytes(main.put("contentHash", hash));
+        String digest = ArtResourceManifestVerifier.sha256(raw);
+        inline.put("manifest.json", Base64.getEncoder().encodeToString(raw));
+        var proof = LightingProfiles.proof(json.readTree(data.read("lighting.json")));
+        String key = proof.path("resourceKey").textValue();
+        var snapshot = json.readTree(jdbc.queryForObject("SELECT snapshot_json FROM wx_3d_scene_publication_resource", String.class));
+        var resource = (com.fasterxml.jackson.databind.node.ObjectNode) snapshot.get("resource");
+        resource.put("content_format", ArtResourceManifestVerifier.LIGHTING)
+                .put("app_compatibility", main.path("appCompatibility").textValue())
+                .put("manifest_sha256", digest).put("content_hash", hash).set("lightingProfile", proof);
+        jdbc.update("UPDATE wx_3d_resource SET resource_type='LIGHTING'");
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET resource_key=?, content_hash=?, manifest_sha256=?, snapshot_json=?",
+                key, hash, digest, snapshot.toString());
+        jdbc.update("UPDATE wx_3d_resource_operation SET after_snapshot=?", snapshot.toString());
+        when(store.lighting("resources/old/")).thenReturn(new LightingMetadata(inline));
+
+        // 当前指针已升到 2，固定发布仍应按第一次提交的内容签发，即使新建组合默认停用。
+        assertEquals(inline, json.readTree(service.file("ticket", key, "manifest.json").get("lightingMetadata")));
+        var packs = json.readTree(data.read("ArtPackManifest.json")).path("packs");
+        assertEquals(4, packs.size());
+        for (var pack : packs) {
+            String path = pack.path("file").textValue();
+            assertFalse(service.file("ticket", key, path).containsKey("lightingMetadata"));
+        }
+        verify(signer, times(5)).signUntil(eq("resources/old/"), anyString(), eq(grant.expiresAt()));
+        assertThrows(ServiceException.class, () -> service.file("ticket", key, "lighting.json"));
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET resource_key='scene-lighting/other'");
+        assertThrows(ServiceException.class, () -> service.file("ticket", "scene-lighting/other", "manifest.json"));
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET resource_key=?,manifest_sha256=?", key, "a".repeat(64));
+        assertThrows(ServiceException.class, () -> service.file("ticket", key, "manifest.json"));
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET manifest_sha256=?", digest);
+        resource.remove("lightingProfile");
+        jdbc.update("UPDATE wx_3d_scene_publication_resource SET snapshot_json=?", snapshot.toString());
+        jdbc.update("UPDATE wx_3d_resource_operation SET after_snapshot=?", snapshot.toString());
+        assertThrows(ServiceException.class, () -> service.file("ticket", key, "manifest.json"));
         verifyNoMoreInteractions(signer);
     }
 

@@ -926,6 +926,24 @@ class Dim3dSceneServiceTest {
     }
 
     /** 隔离资源文件核验，使用实际模板唯一索引和事务检查首发、同名新任务及旧来源碰撞。 */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"b","c","d","e"})
+    void workbenchProbeLifecycle(String group) throws Exception {
+        // 仅改灯的工作台样本复用同一目录结构，只需单独传入共存组和第二个发布任务。
+        var paired = System.getProperty("lighting.sharedFixture");
+        String root = System.getProperty("lighting.fixtureRoot");
+        if (paired != null && "b".equals(group)) root = paired;
+        org.junit.jupiter.api.Assumptions.assumeTrue(root != null);
+        String output = System.getProperty("lighting.runtimeOutput");
+        Path destination = null;
+        if (output != null) {
+            destination = Path.of(output).toAbsolutePath().normalize();
+            assertTrue(destination.startsWith(Path.of("D:/UnityProject/jtyf-dts-webgpu/artifacts/Builds/latest/acceptance")));
+            Files.createDirectories(destination);
+        }
+        new LightingProbeScenario(jdbc,service,access).run(Path.of(root),group,destination);
+    }
+
     @Test void lightingTasksOnlyCreateIndependentTemplates() {
         var dependencies=mock(ScenePublicationDependencyService.class);
         Dim3dSceneService target=org.springframework.test.util.AopTestUtils.getUltimateTargetObject(service);

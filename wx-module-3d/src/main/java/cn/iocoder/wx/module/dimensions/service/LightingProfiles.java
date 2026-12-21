@@ -7,7 +7,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.*;
 
-/** 按两端实测组合精确求交。不同能力组合、平台和朝向之间均不能借用验收结果。 */
+/** 网页单独公告已验证的完整组合，旧公告仍只表示两端交集。 */
 @Component
 final class LightingProfiles {
     private static final List<String> ORDER=List.of("baked-color","directional","shadow-mask","light-probes","reflection-probes");
@@ -41,7 +41,7 @@ final class LightingProfiles {
         if (!mode.equals(node.path("lightmapsMode").textValue())) throw invalid();
         return new Profile(mode,List.copyOf(keys));
     }
-    /** 单平台仅开放普通场景的基础烘焙。双平台仍要求能力完全一致，拒绝未知平台。 */
+    /** 平台从实际清单取得，禁止用另一平台或空对象补齐。 */
     static List<String> platforms(JsonNode collection) {
         if (!collection.isObject() || collection.isEmpty()) throw invalid();
         var selected=List.of("StandaloneWindows64","WebGL").stream().filter(collection::has).toList();
@@ -52,8 +52,9 @@ final class LightingProfiles {
         var selected=platforms(manifests);
         var profile=read(manifests.get(selected.get(0)));
         if (selected.size()==1) {
+            if ("WebGL".equals(selected.get(0)) && webProfile(profile)) return webSupport(profile);
             if (!BASE.equals(profile)) throw invalid();
-            return new Support(profile.lightmapsMode(),profile.requiredCapabilities(),true,List.of());
+            return new Support(profile.lightmapsMode(), profile.requiredCapabilities(), true, List.of());
         }
         if (!profile.equals(read(manifests.get(selected.get(1))))) throw invalid();
         return support(profile);
@@ -62,7 +63,8 @@ final class LightingProfiles {
         var version=node.path("schemaVersion");
         if (!version.isInt()) throw invalid();
         if (version.asInt()==1 && BASE.lightmapsMode().equals(node.path("lightmapsMode").textValue())) {
-            for (String key:List.of("requiredCapabilities","directionSpace","mixedLights","lightProbes","reflectionProbes"))
+            for (String key:List.of("requiredCapabilities","directionSpace","mixedLights","lightProbes","reflectionProbes",
+                    "bakeId","bakeInputSha256","bakeOutputSha256","lightProbesKey"))
                 if (node.has(key)) throw invalid();
             return BASE;
         }
@@ -71,6 +73,61 @@ final class LightingProfiles {
         if (profile.equals(BASE)) throw invalid();
         return profile;
     }
+    // 普通场景仅验证了非方向性颜色图与两类探针。网页开关不推导地理、桌面或其他组合。
+    private static boolean webProfile(Profile profile) {
+        return "NonDirectional".equals(profile.lightmapsMode()) && !profile.has("shadow-mask");
+    }
+
+    private Support webSupport(Profile profile) {
+        boolean enabled = BASE.equals(profile) || Arrays.asList(web.split(",")).contains(profile.key() + "@local");
+        return new Support(profile.lightmapsMode(), profile.requiredCapabilities(), enabled, List.of());
+    }
+
+    List<Support> advertisedWeb() {
+        var result = new ArrayList<Support>();
+        for (int bits = 0; bits < 4; bits++) {
+            var keys = new ArrayList<>(BASE.requiredCapabilities());
+            if ((bits & 1) != 0) keys.add("light-probes");
+            if ((bits & 2) != 0) keys.add("reflection-probes");
+            var support = webSupport(new Profile("NonDirectional", List.copyOf(keys)));
+            if (support.local()) result.add(support);
+        }
+        return result;
+    }
+
+    /** 禁止用平台交集代替网页公告。此处只控制新上传和提交，读取已冻结资源不经过开关。 */
+    void requireUpload(String platform, JsonNode light) {
+        var profile = sidecar(light);
+        if (profile.has("light-probes") || profile.has("reflection-probes")) {
+            if (!"WebGL".equals(platform) || !webProfile(profile) || !webSupport(profile).local()) throw invalid();
+        }
+    }
+
+    /** 按已通过文件闭包校验的清单生成，调用者的声明不能直接进入修订证明。 */
+    static JsonNode proof(JsonNode light) {
+        var profile = sidecar(light);
+        var proof = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("resourceKey", "scene-lighting/" + light.path("sceneId").asText())
+                .put("lightmapsMode", profile.lightmapsMode());
+        var caps = proof.putArray("requiredCapabilities");
+        profile.requiredCapabilities().forEach(caps::add);
+        return proof;
+    }
+
+    /** 新建与发布母版仍调用 require。历史实例允许在停发后使用已锁定的网页修订。 */
+    void requireFixed(JsonNode manifests, JsonNode heading) {
+        var selected = platforms(manifests);
+        if (heading == null && selected.equals(List.of("WebGL")) && webProfile(read(manifests.get("WebGL")))) return;
+        require(manifests, heading);
+    }
+
+    /** 旧的基础修订没有能力证明。探针组合必须有同一操作写入的证明，反向降为基础也不允许。 */
+    static void verifyProof(JsonNode snapshot, String key, Profile expected) {
+        var proof = snapshot.path("lightingProfile");
+        if (proof.isMissingNode() && !expected.has("light-probes") && !expected.has("reflection-probes")) return;
+        if (!key.equals(proof.path("resourceKey").textValue()) || !expected.equals(read(proof))) throw invalid();
+    }
+
     private boolean both(Profile profile,String suffix) {
         String key=profile.key()+"@"+suffix;
         return Arrays.asList(web.split(",")).contains(key) && Arrays.asList(windows.split(",")).contains(key);

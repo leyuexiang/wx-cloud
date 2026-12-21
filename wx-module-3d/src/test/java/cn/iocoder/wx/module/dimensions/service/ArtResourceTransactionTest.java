@@ -98,6 +98,65 @@ class ArtResourceTransactionTest {
         assertThrows(ServiceException.class,()->LightingSourceVerifier.singleVersion(snapshot,store,verifier,"model/23"));
     }
 
+    /** 真实工作台元数据代入数据库分配的编号。错误资源和缺包均不得先获得上传地址。 */
+    @Test void probePlanIsCheckedBeforeSigningAndCommit() throws Exception {
+        var inline = json.createObjectNode();
+        for (String name : LightingMetadata.NAMES) {
+            try (var stream = getClass().getResourceAsStream("/lighting/probes/" + name)) {
+                inline.put(name, Base64.getEncoder().encodeToString(Objects.requireNonNull(stream).readAllBytes()));
+            }
+        }
+        var main = (ObjectNode) json.readTree(new LightingMetadata(inline).read("manifest.json"));
+        var request = json.createObjectNode().put("operationId", UUID.randomUUID().toString())
+                .put("operationType", "CREATE").put("resourceScope", "GLOBAL_SYSTEM");
+        request.putObject("metadata").put("resourceName", "probe").put("resourceType", "LIGHTING")
+                .put("assetName", main.path("entry").path("assetName").asText());
+        operation = resources.create(request);
+        var profiles = new LightingProfiles();
+        profiles.web = "baked-color+light-probes+reflection-probes@local";
+        ReflectionTestUtils.setField(tx, "lightingProfiles", profiles);
+        var plan = json.createObjectNode();
+        var files = plan.putArray("files");
+        for (var file : main.path("files")) if (!LightingMetadata.NAMES.contains(file.path("path").asText()))
+            files.add(((ObjectNode) file).deepCopy().put("size", file.path("size").asLong()));
+        plan.set("lightingMetadata", inline);
+        assertThrows(ServiceException.class, () -> tx.uploadTargets(op(), plan));
+        main.put("resourceId", operation.get("resourceId").toString());
+        main.put("contentHash", verifier.canonicalHash(main));
+        byte[] raw = json.writeValueAsBytes(main);
+        inline.put("manifest.json", Base64.getEncoder().encodeToString(raw));
+        var missing = plan.deepCopy();
+        missing.withArray("files").remove(0);
+        assertThrows(ServiceException.class, () -> tx.uploadTargets(op(), missing));
+        profiles.web = "baked-color+light-probes@local,baked-color+reflection-probes@local";
+        assertThrows(ServiceException.class, () -> tx.uploadTargets(op(), plan));
+        assertNull(db.queryForObject("SELECT candidate_descriptor FROM wx_3d_resource_operation WHERE id=?",String.class,op()));
+        profiles.web = "baked-color+light-probes+reflection-probes@local";
+        assertEquals(4, ((List<?>)tx.uploadTargets(op(),plan).get("targets")).size());
+        profiles.web = "";
+        assertThrows(ServiceException.class, () -> tx.uploadTargets(op(), plan));
+        var body = json.createObjectNode().put("manifestPath","manifest.json").put("manifestSha256",ArtResourceManifestVerifier.sha256(raw))
+                .put("contentHash",main.path("contentHash").asText()).put("platform","WebGL")
+                .put("contentFormat",ArtResourceManifestVerifier.LIGHTING).put("appCompatibility",main.path("appCompatibility").asText());
+        assertThrows(ServiceException.class, () -> tx.commit(op(),body));
+        verify(store, never()).freeze(anyString(), anyString(), anyList());
+        profiles.web = "baked-color+light-probes+reflection-probes@local";
+        var real = new ArtResourceClosureVerifier();
+        ReflectionTestUtils.setField(real,"store",store);
+        ReflectionTestUtils.setField(real,"manifest",verifier);
+        ReflectionTestUtils.setField(tx,"closure",real);
+        assertEquals("COMMITTED",tx.commit(op(),body).get("status"));
+        profiles.web = "";
+        assertEquals("COMMITTED",tx.commit(op(),body).get("status"));
+        verify(store).freeze(anyString(),anyString(),argThat(rows -> rows.size() == 4));
+        var frozen = json.readTree(db.queryForObject(
+                "SELECT after_snapshot FROM wx_3d_resource_operation WHERE id=?", String.class, op()));
+        var proof = frozen.path("resource").path("lightingProfile");
+        assertEquals("scene-lighting/" + json.readTree(new LightingMetadata(inline).read("lighting.json")).path("sceneId").asText(),
+                proof.path("resourceKey").asText());
+        assertEquals(3, proof.path("requiredCapabilities").size());
+    }
+
     @Test void onlyPhysicalLightingPacksAreFrozenAndMetadataIsPinned() throws Exception {
         var request=json.createObjectNode().put("operationId",UUID.randomUUID().toString())
                 .put("operationType","CREATE").put("resourceScope","GLOBAL_SYSTEM");
@@ -112,11 +171,7 @@ class ArtResourceTransactionTest {
                 .put("packManifestPath","ArtPackManifest.json").put("catalogPath","ArtResourceCatalog.json")
                 .put("lightingManifestPath","lighting.json");
         var files=main.putArray("files");
-        for (var name:List.of("ArtResourceCatalog.json","ArtPackManifest.json","lighting.json")) {
-            var raw="{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            data.put(name,Base64.getEncoder().encodeToString(raw));
-            files.addObject().put("path",name).put("size","2").put("sha256",ArtResourceManifestVerifier.sha256(raw));
-        }
+        ArtContractFixtures.basicLighting(data, files, "light.ab");
         var pack=files.addObject().put("path","light.ab").put("size","10").put("sha256","a".repeat(64));
         plan.putArray("files").add(pack.deepCopy().put("size",10));
         main.put("contentHash",verifier.canonicalHash(main));

@@ -216,6 +216,43 @@ class ScenePublicationServiceTest {
         assertThrows(ServiceException.class,()->resolver.lightingPins(root,2,null));
     }
 
+    /** 停发后仍按服务器冻结的网页光照证明锁定旧修订，禁止借用其他组合或冒充基础清单。 */
+    @Test void existingProbeSceneUsesFrozenProofAfterWithdrawal() throws Exception {
+        var json = new ObjectMapper();
+        var resolver = new ScenePublicationDependencyService();
+        ReflectionTestUtils.setField(resolver, "jdbc", jdbc);
+        ReflectionTestUtils.setField(resolver, "parser", new ArtResourceManifestVerifier());
+        var root = json.createObjectNode();
+        root.putArray("resources").addObject().put("resourceKey","model/29").put("kind","unity-model").put("assetId","101");
+        var lighting = root.putObject("lightingTemplate").put("lightingResourceKey","scene-lighting/park")
+                .put("templateSceneId","450").put("templateVersionNo",1);
+        var web = lighting.putObject("platformManifests").putObject("WebGL").put("lightmapsMode","NonDirectional");
+        var caps = web.putArray("requiredCapabilities").add("baked-color").add("light-probes").add("reflection-probes");
+        var entries = web.putArray("resources");
+        for (long id : java.util.List.of(101L,102L)) {
+            resource(id,"0","WebGL",id==102);
+            entries.addObject().put("resourceKey",id==102?"scene-lighting/park":"model/29")
+                    .put("assetId",Long.toString(id)).put("revision","1")
+                    .put("contentHash","a".repeat(64)).put("manifestSha256","b".repeat(64));
+        }
+        assertThrows(ServiceException.class, () -> resolver.lightingPins(root,2,null));
+        var snapshot = json.readTree(jdbc.queryForObject(
+                "SELECT after_snapshot FROM wx_3d_resource_operation WHERE resource_id=102", String.class));
+        var proof = ((com.fasterxml.jackson.databind.node.ObjectNode)snapshot.get("resource")).putObject("lightingProfile");
+        proof.put("resourceKey","scene-lighting/park").put("lightmapsMode","NonDirectional");
+        proof.set("requiredCapabilities",caps.deepCopy());
+        jdbc.update("UPDATE wx_3d_resource_operation SET after_snapshot=? WHERE resource_id=102",snapshot.toString());
+        assertEquals(2, resolver.lightingPins(root,2,null).size());
+        assertEquals(2, resolver.resolve(root.toString(),2,null).size());
+        caps.remove(2);
+        assertThrows(ServiceException.class, () -> resolver.lightingPins(root,2,null));
+        caps.remove(1);
+        assertThrows(ServiceException.class, () -> resolver.lightingPins(root,2,null));
+        caps.add("light-probes").add("reflection-probes");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) entries.get(1)).put("manifestSha256","c".repeat(64));
+        assertThrows(ServiceException.class, () -> resolver.lightingPins(root,2,null));
+    }
+
     private void resource(long id, String owner) throws Exception {
         resource(id,owner,"WebGL",false);
     }

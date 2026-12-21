@@ -9,6 +9,7 @@ import static cn.iocoder.wx.module.dimensions.exception.ArtResourceErrorCode.*;
 final class LightingMetadata {
     static final String FIELD="lightingMetadata";
     static final String MAIN="manifest.json";
+    static final int MAX_LIGHTING_BYTES = 1_048_576;
     static final Set<String> NAMES=Set.of(MAIN,"ArtPackManifest.json","ArtResourceCatalog.json","lighting.json");
     private final Map<String,byte[]> bytes=new HashMap<>();
     private final JsonNode encoded;
@@ -22,12 +23,19 @@ final class LightingMetadata {
                 throw ServiceException.of(INVALID_CLOSURE);
             try {
                 byte[] raw=Base64.getDecoder().decode(value);
-                if (!Base64.getEncoder().encodeToString(raw).equals(value)) throw ServiceException.of(INVALID_CLOSURE);
+                if (!Base64.getEncoder().encodeToString(raw).equals(value)
+                        || ("lighting.json".equals(name) && raw.length > MAX_LIGHTING_BYTES)) throw ServiceException.of(INVALID_CLOSURE);
                 bytes.put(name,raw);
             } catch (IllegalArgumentException e) { throw ServiceException.of(INVALID_CLOSURE); }
         }
         encoded=data;
     }
+    /** 入口会限制原始请求字节数。内部重试路径也测量带实际编号、编码元数据及物理包列表的完整正文。 */
+    static void requirePlanSize(JsonNode plan) {
+        if (plan.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > ArtResourceManifestVerifier.MAX_MANIFEST_BYTES)
+            throw ServiceException.of(INVALID_CLOSURE);
+    }
+
     String response() { return encoded.toString(); }
     byte[] read(String path) {
         if (!bytes.containsKey(path)) throw ServiceException.of(INVALID_CLOSURE);

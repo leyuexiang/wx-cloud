@@ -37,7 +37,8 @@ public class ScenePublicationDependencyService {
         String lightKey=field(lighting,"lightingResourceKey");
         var manifests=lighting.path("platformManifests");
         if (lightKey.isBlank()) throw invalid();
-        lightingProfiles.require(manifests,lighting.has("geoAnchor") ? lighting.path("headingDegrees") : null);
+        if (lighting.has("geoAnchor") != lighting.has("headingDegrees")) throw invalid();
+        lightingProfiles.requireFixed(manifests,lighting.has("geoAnchor") ? lighting.path("headingDegrees") : null);
         var platforms=LightingProfiles.platforms(manifests);
         String primary=manifests.has("WebGL")?"WebGL":"StandaloneWindows64";
         Set<String> expected=null;
@@ -66,7 +67,11 @@ public class ScenePublicationDependencyService {
                             || !"unity-model".equals(field(entry,"kind"))) throw invalid();
                 }
             }
-            result.addAll(resolvePlatform(selected,tenant,sourcePublication,platform,lightKey));
+            var pins = resolvePlatform(selected,tenant,sourcePublication,platform,lightKey);
+            var light = pins.stream().filter(pin -> pin.key().equals(lightKey)).findFirst().orElseThrow(ScenePublicationDependencyService::invalid);
+            if (!"GLOBAL_SYSTEM".equals(light.scope()) || !"0".equals(light.owner())) throw invalid();
+            LightingProfiles.verifyProof(parse(light.snapshot()).path("resource"), lightKey, LightingProfiles.read(manifests.get(platform)));
+            result.addAll(pins);
         }
         return result;
     }

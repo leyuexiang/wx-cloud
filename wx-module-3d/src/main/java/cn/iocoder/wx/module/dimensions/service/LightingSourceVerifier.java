@@ -39,13 +39,11 @@ record LightingSourceVerifier(JdbcTemplate jdbc, ArtResourceObjectStore store, A
             String prefix=saved.path("storage_prefix").asText(),path=saved.path("manifest_path").asText();
             var metadata=store.lighting(prefix);
             var main=parser.verify(metadata.read(path),saved.path("id").asText(),saved.path("manifest_sha256").asText(),path);
-            metadata.packages(main);
-            if (!platform.equals(main.platform()) || !main.format().equals(ArtResourceManifestVerifier.LIGHTING)) throw invalid();
-            String dataPath=main.entry().get("lightingManifestPath");
-            var file=main.files().stream().filter(f->f.path().equals(dataPath)).findFirst().orElseThrow(LightingSourceVerifier::invalid);
-            byte[] data=metadata.read(dataPath);
-            if (data.length!=file.size() || !file.sha256().equals(ArtResourceManifestVerifier.sha256(data))) throw invalid();
-            var root=parser.parse(data);
+            if (!platform.equals(main.platform()) || !main.format().equals(ArtResourceManifestVerifier.LIGHTING)
+                    || !main.contentHash().equals(saved.path("content_hash").asText())
+                    || !main.compatibility().equals(saved.path("app_compatibility").asText())) throw invalid();
+            var root = ArtResourceClosureVerifier.inspectLighting(main, metadata, parser).light();
+            LightingProfiles.verifyProof(saved, lightKey, LightingProfiles.sidecar(root));
             if (!LightingProfiles.sidecar(root).equals(LightingProfiles.read(lighting.path("platformManifests").path(platform)))) throw invalid();
             if (!lightKey.equals("scene-lighting/"+root.path("sceneId").asText()) || root.path("instances").size()!=placements.size()) throw invalid();
             Map<String,Set<String>> renderers=new HashMap<>();
